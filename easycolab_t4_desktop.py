@@ -1,0 +1,2194 @@
+#!/usr/bin/env python3
+"""
+EasyKaggle-T4 Studio — Google Colab T4 & Kaggle 双卡 T4×2 本地 Windows 桌面工作台 (PySide6)
+特性：
+  - 支持 Google Colab 免费 T4 (15GB) / Kaggle 免费双卡 T4×2 (30GB 显存 · 31GB 内存 · 30h/周) / 自定义算力节点
+  - 本地原生界面直接调用远程 GPU 算力：AI 生图 / AI 视频 / 声音克隆与配音 / 一键音视频合成
+  - 生成的所有图片、视频、音频自动下载保存到 %USERPROFILE%/Videos/EasyColab_T4
+  - 完整兼容 Python 源码运行与 PyInstaller 打包后的独立 Windows .exe（内置子命令桥接自举）
+"""
+
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import zlib
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, List, Optional, Tuple
+
+if os.name == "nt":
+    _dll_dir = os.path.join(sys.base_prefix, "DLLs")
+    if os.path.isdir(_dll_dir):
+        try:
+            os.add_dll_directory(_dll_dir)
+        except Exception:
+            pass
+        os.environ["PATH"] = _dll_dir + os.pathsep + os.environ.get("PATH", "")
+
+# PyInstaller 冻结态子进程自举路由：在导入 PySide6 之前直接分发桥接子命令，启动快且避免递归拉起 GUI
+if len(sys.argv) >= 2 and sys.argv[1] in ("--bridge-colab", "--bridge-kaggle"):
+    _bridge_mode = sys.argv[1]
+    sys.argv = [sys.argv[0]] + sys.argv[2:]
+    if _bridge_mode == "--bridge-colab":
+        import t4_colab_bridge
+
+        t4_colab_bridge.main()
+    else:
+        import kaggle_bridge
+
+        kaggle_bridge.main()
+    sys.exit(0)
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QFont, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
+
+
+def _resolve_asset(filename: str) -> Path:
+    cand = APP_DIR / filename
+    if cand.is_file():
+        return cand
+    return RESOURCE_DIR / filename
+
+
+BRIDGE_PY = APP_DIR / "t4_colab_bridge.py"
+KAGGLE_BRIDGE_PY = APP_DIR / "kaggle_bridge.py"
+SERVER_PY = _resolve_asset("easycolab_t4_app.py")
+NOTEBOOK_IPYNB = _resolve_asset("EasyColab_T4_Server.ipynb")
+KAGGLE_NOTEBOOK_IPYNB = _resolve_asset("EasyColab_Kaggle_T4x2.ipynb")
+DEFAULT_KAGGLE_NB_URL = "https://www.kaggle.com/code"
+
+LOCAL_OUT_ROOT = Path(os.path.expanduser("~")) / "Videos" / "EasyColab_T4"
+LOCAL_IMG_DIR = LOCAL_OUT_ROOT / "images"
+LOCAL_VID_DIR = LOCAL_OUT_ROOT / "videos"
+LOCAL_AUD_DIR = LOCAL_OUT_ROOT / "audio"
+LOCAL_MUX_DIR = LOCAL_OUT_ROOT / "muxed"
+SETTINGS_FILE = LOCAL_OUT_ROOT / "settings.json"
+LOCAL_LOG_FILE = (LOCAL_OUT_ROOT / "logs" / "desktop.log") if IS_FROZEN else (APP_DIR / "logs" / "desktop.log")
+
+for _d in (LOCAL_OUT_ROOT, LOCAL_IMG_DIR, LOCAL_VID_DIR, LOCAL_AUD_DIR, LOCAL_MUX_DIR, LOCAL_LOG_FILE.parent):
+    _d.mkdir(parents=True, exist_ok=True)
+
+_SUBPROC_KWARGS: dict = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+def build_bridge_cmd(bridge: str, args: List[str], unbuffered: bool = False) -> List[str]:
+    """构建桥接子进程命令：源码模式调用 .py，PyInstaller .exe 模式通过内置自举参数运行。"""
+    if IS_FROZEN:
+        flag = "--bridge-kaggle" if bridge == "kaggle" else "--bridge-colab"
+        return [sys.executable, flag] + list(args)
+    script = KAGGLE_BRIDGE_PY if bridge == "kaggle" else BRIDGE_PY
+    prefix = [sys.executable, "-u", str(script)] if unbuffered else [sys.executable, str(script)]
+    return prefix + list(args)
+
+
+def open_path_in_os(path: Path) -> None:
+    try:
+        os.startfile(str(path))  # Windows native open
+    except Exception:
+        pass
+
+
+def copy_gradio_file(src: Any, dest_dir: Path, prefix: str, default_ext: str) -> Optional[Path]:
+    if not src:
+        return None
+    if isinstance(src, dict):
+        src = src.get("video") or src.get("path") or src.get("url")
+    if isinstance(src, (list, tuple)) and src:
+        src = src[0]
+    if not isinstance(src, str) or not src:
+        return None
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dst: Optional[Path] = None
+    if os.path.isfile(src):
+        ext = Path(src).suffix or default_ext
+        dst = dest_dir / f"{prefix}_{ts}{ext}"
+        try:
+            shutil.copy2(src, dst)
+        except PermissionError:
+            # 目标目录不可写（例如以受限令牌运行）时，退回到项目内的可写目录
+            fallback = APP_DIR / "outputs"
+            fallback.mkdir(parents=True, exist_ok=True)
+            dst = fallback / f"{prefix}_{ts}{ext}"
+            shutil.copy2(src, dst)
+        return dst
+    if src.startswith("http://") or src.startswith("https://"):
+        import requests
+
+        ext = Path(src.split("?")[0]).suffix or default_ext
+        dst = dest_dir / f"{prefix}_{ts}{ext}"
+        r = requests.get(src, timeout=120)
+        r.raise_for_status()
+        try:
+            dst.write_bytes(r.content)
+        except PermissionError:
+            fallback = APP_DIR / "outputs"
+            fallback.mkdir(parents=True, exist_ok=True)
+            dst = fallback / f"{prefix}_{ts}{ext}"
+            dst.write_bytes(r.content)
+        return dst
+    return None
+
+
+# ==============================================================================
+# 后台线程 Worker（保证界面绝不卡死）
+# ==============================================================================
+class SubprocessStreamWorker(QThread):
+    log_line = Signal(str)
+    open_url = Signal(str)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, args: List[str], script_path: Optional[Path] = None, bridge: Optional[str] = None):
+        super().__init__()
+        self.args = args
+        if bridge in ("colab", "kaggle"):
+            self.bridge = bridge
+        elif script_path is not None and Path(script_path).name == "kaggle_bridge.py":
+            self.bridge = "kaggle"
+        else:
+            self.bridge = "colab"
+
+    def run(self):
+        try:
+            proc = subprocess.Popen(
+                build_bridge_cmd(self.bridge, self.args, unbuffered=True),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **_SUBPROC_KWARGS,
+            )
+            found_url = ""
+            err_msg = ""
+            all_lines = []
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                all_lines.append(line)
+                if line.startswith("WAKE_URL:"):
+                    found_url = line.split("WAKE_URL:", 1)[1].strip()
+                elif line.startswith("WAKE_ERROR:"):
+                    err_msg = line.split("WAKE_ERROR:", 1)[1].strip()
+                elif line.startswith("OPEN_BROWSER:"):
+                    self.open_url.emit(line.split("OPEN_BROWSER:", 1)[1].strip())
+                    continue
+                self.log_line.emit(line)
+            rc = proc.wait()
+            if err_msg:
+                self.failed.emit(err_msg)
+            elif found_url:
+                self.finished_ok.emit(found_url)
+            elif rc == 0:
+                self.finished_ok.emit("\n".join(all_lines))
+            else:
+                self.failed.emit(f"进程退出码 {rc}")
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class CallableWorker(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn: Callable[[], Any]):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            res = self.fn()
+            self.succeeded.emit(res)
+        except Exception as e:
+            traceback.print_exc()
+            self.failed.emit(str(e))
+
+
+# ==============================================================================
+# 主窗口
+# ==============================================================================
+DARK_QSS = """
+QMainWindow, QWidget {
+    background-color: #0f172a;
+    color: #e2e8f0;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QGroupBox {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 10px;
+    margin-top: 10px;
+    padding: 12px 10px 10px 10px;
+    font-weight: bold;
+    color: #f8fafc;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 6px;
+}
+QLineEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget {
+    background-color: #0b1120;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 6px 8px;
+    color: #f1f5f9;
+}
+QLineEdit:focus, QTextEdit:focus, QComboBox:focus {
+    border: 1px solid #6366f1;
+}
+QPushButton {
+    background-color: #334155;
+    border: 1px solid #475569;
+    border-radius: 7px;
+    padding: 7px 12px;
+    color: #f8fafc;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #475569;
+}
+QPushButton:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+}
+QPushButton#PrimaryBtn {
+    background-color: #4f46e5;
+    border: 1px solid #6366f1;
+    color: #ffffff;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #4338ca;
+}
+QPushButton#DangerBtn {
+    background-color: #991b1b;
+    border: 1px solid #dc2626;
+    color: #ffffff;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #7f1d1d;
+}
+QTabWidget::pane {
+    border: 1px solid #334155;
+    border-radius: 10px;
+    background-color: #1e293b;
+    padding: 8px;
+}
+QTabBar::tab {
+    background-color: #0f172a;
+    border: 1px solid #334155;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 8px 16px;
+    margin-right: 4px;
+    color: #94a3b8;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #1e293b;
+    color: #ffffff;
+    border-color: #6366f1;
+}
+"""
+
+
+class EasyColabT4Desktop(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("EasyKaggle-T4 Studio · Colab T4 & Kaggle 双卡 T4×2 多模态桌面工作台")
+        self.resize(1380, 860)
+        self.setStyleSheet(DARK_QSS)
+
+        self.gradio_url: str = ""
+        self.active_node: str = "colab"
+        self.node_urls: dict = {"colab": "", "kaggle": "", "custom": ""}
+        self.kaggle_nb_url: str = ""
+        self.client: Any = None
+        self.active_workers: List[QThread] = []
+
+        self.last_img_path: Optional[Path] = None
+        self.last_vid_path: Optional[Path] = None
+        self.last_aud_path: Optional[Path] = None
+        self.last_mux_path: Optional[Path] = None
+
+        self.last_activity_ts: float = time.time()
+        self.idle_triggered: bool = False
+        self.idle_timer = QTimer(self)
+        self.idle_timer.setInterval(1000)
+        self.idle_timer.timeout.connect(self._on_idle_tick)
+
+        self._build_ui()
+        self._load_settings()
+        self.idle_timer.start()
+        self.refresh_auth_status()
+        self.refresh_kaggle_status()
+        self.refresh_history_list()
+
+    # ------------------------------------------------------------------
+    # UI 构建
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        main_layout = QHBoxLayout(root)
+        main_layout.setContentsMargins(12, 12, 12, 12)
+        main_layout.setSpacing(10)
+
+        splitter = QSplitter(Qt.Horizontal)
+        main_layout.addWidget(splitter)
+
+        # ==================== 左侧栏：连接与算力控制 ====================
+        left_panel = QWidget()
+        left_panel.setMinimumWidth(290)
+        left_panel.setMaximumWidth(340)
+        left_lay = QVBoxLayout(left_panel)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+
+        title_lbl = QLabel("⚡ EasyKaggle-T4 Studio")
+        title_lbl.setFont(QFont("Microsoft YaHei UI", 14, QFont.Bold))
+        sub_lbl = QLabel("Colab T4 & Kaggle 双卡 T4×2 · 多模态工作台")
+        sub_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        left_lay.addWidget(title_lbl)
+        left_lay.addWidget(sub_lbl)
+
+        # 1. 算力节点切换与部署
+        auth_box = QGroupBox("1. 算力节点切换与部署")
+        auth_lay = QVBoxLayout(auth_box)
+
+        node_row = QHBoxLayout()
+        node_row.addWidget(QLabel("算力节点:"))
+        self.node_combo = QComboBox()
+        self.node_combo.addItem("Google Colab (免费 T4 · 15GB)", "colab")
+        self.node_combo.addItem("Kaggle Notebook (双卡 T4×2 · 30GB)", "kaggle")
+        self.node_combo.addItem("自定义算力节点 (其他云 / 本地)", "custom")
+        node_row.addWidget(self.node_combo, stretch=1)
+        auth_lay.addLayout(node_row)
+
+        self.node_stack = QStackedWidget()
+
+        # Page 0: Colab
+        colab_page = QWidget()
+        colab_lay = QVBoxLayout(colab_page)
+        colab_lay.setContentsMargins(0, 4, 0, 0)
+        self.auth_status_lbl = QLabel("正在检测本地授权...")
+        self.auth_status_lbl.setWordWrap(True)
+        colab_lay.addWidget(self.auth_status_lbl)
+
+        auth_btn_row = QHBoxLayout()
+        self.btn_refresh_auth = QPushButton("刷新")
+        self.btn_bind_auth = QPushButton("绑定 / 换号")
+        auth_btn_row.addWidget(self.btn_refresh_auth)
+        auth_btn_row.addWidget(self.btn_bind_auth)
+        colab_lay.addLayout(auth_btn_row)
+
+        self.btn_wake_t4 = QPushButton("🚀 一键唤醒免费 T4 并部署")
+        self.btn_wake_t4.setObjectName("PrimaryBtn")
+        self.btn_wake_t4.setMinimumHeight(38)
+        colab_lay.addWidget(self.btn_wake_t4)
+
+        colab_web_row = QHBoxLayout()
+        self.btn_open_colab_web = QPushButton("📒 Colab 网页")
+        self.btn_locate_ipynb = QPushButton("📄 定位 Notebook")
+        colab_web_row.addWidget(self.btn_open_colab_web)
+        colab_web_row.addWidget(self.btn_locate_ipynb)
+        colab_lay.addLayout(colab_web_row)
+        self.node_stack.addWidget(colab_page)
+
+        # Page 1: Kaggle T4x2
+        kaggle_page = QWidget()
+        kaggle_lay = QVBoxLayout(kaggle_page)
+        kaggle_lay.setContentsMargins(0, 4, 0, 0)
+        kaggle_info = QLabel("⚡ 双卡 T4×2 (30GB 显存 · 30GB 内存 · 30h/周)")
+        kaggle_info.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        kaggle_info.setWordWrap(True)
+        kaggle_lay.addWidget(kaggle_info)
+
+        self.kaggle_nb_input = QLineEdit("")
+        self.kaggle_nb_input.setPlaceholderText("可选：Kaggle Notebook 编辑页 URL（留空打开控制台）")
+        kaggle_lay.addWidget(self.kaggle_nb_input)
+
+        self.btn_wake_kaggle = QPushButton("🚀 一键同步并唤醒 Kaggle T4×2")
+        self.btn_wake_kaggle.setObjectName("PrimaryBtn")
+        self.btn_wake_kaggle.setMinimumHeight(36)
+        kaggle_lay.addWidget(self.btn_wake_kaggle)
+
+        kaggle_web_row = QHBoxLayout()
+        self.btn_open_kaggle_web = QPushButton("🌐 Kaggle 控制台")
+        self.btn_cleanup_kaggle = QPushButton("🧹 清理排队任务")
+        kaggle_web_row.addWidget(self.btn_open_kaggle_web)
+        kaggle_web_row.addWidget(self.btn_cleanup_kaggle)
+        kaggle_lay.addLayout(kaggle_web_row)
+
+        self.btn_copy_kaggle_cell = QPushButton("📋 复制一键启动 Cell（不覆盖 ComfyUI）")
+        kaggle_lay.addWidget(self.btn_copy_kaggle_cell)
+
+        kaggle_sub_row = QHBoxLayout()
+        self.btn_locate_kaggle_ipynb = QPushButton("📄 Kaggle 专版")
+        self.btn_bind_kaggle_json = QPushButton("🔑 绑定 API Token")
+        kaggle_sub_row.addWidget(self.btn_locate_kaggle_ipynb)
+        kaggle_sub_row.addWidget(self.btn_bind_kaggle_json)
+        kaggle_lay.addLayout(kaggle_sub_row)
+
+        self.kaggle_auth_lbl = QLabel("ℹ️ 网页端可直接启动；绑定 kaggle.json 可选")
+        self.kaggle_auth_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.kaggle_auth_lbl.setWordWrap(True)
+        kaggle_lay.addWidget(self.kaggle_auth_lbl)
+        self.node_stack.addWidget(kaggle_page)
+
+        # Page 2: 自定义节点
+        custom_page = QWidget()
+        custom_lay = QVBoxLayout(custom_page)
+        custom_lay.setContentsMargins(0, 4, 0, 0)
+        custom_info = QLabel(
+            "🖥️ 可用于 AutoDL / 仙宫云 / 本地独显等任意算力平台：\n"
+            "在远端运行 easycolab_t4_app.py 后，把生成的公网或内网链接粘贴到下方连接即可。"
+        )
+        custom_info.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        custom_info.setWordWrap(True)
+        custom_lay.addWidget(custom_info)
+        self.btn_locate_server_py = QPushButton("📄 定位 easycolab_t4_app.py")
+        custom_lay.addWidget(self.btn_locate_server_py)
+        custom_lay.addStretch(1)
+        self.node_stack.addWidget(custom_page)
+
+        auth_lay.addWidget(self.node_stack)
+        left_lay.addWidget(auth_box)
+
+        # 2. 当前节点服务连接
+        conn_box = QGroupBox("2. 当前节点服务连接")
+        conn_lay = QVBoxLayout(conn_box)
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("粘贴 https://xxxx.gradio.live")
+        conn_lay.addWidget(self.url_input)
+
+        conn_btn_row = QHBoxLayout()
+        self.btn_connect = QPushButton("连接服务")
+        self.btn_connect.setObjectName("PrimaryBtn")
+        self.btn_open_webui = QPushButton("浏览器打开")
+        conn_btn_row.addWidget(self.btn_connect)
+        conn_btn_row.addWidget(self.btn_open_webui)
+        conn_lay.addLayout(conn_btn_row)
+
+        self.conn_state_lbl = QLabel("⚪ 未连接云端服务端")
+        self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+        self.conn_state_lbl.setWordWrap(True)
+        conn_lay.addWidget(self.conn_state_lbl)
+        left_lay.addWidget(conn_box)
+
+        # 3. 显存与实例管理
+        ctrl_box = QGroupBox("3. 闲置休眠与实例控制")
+        ctrl_lay = QVBoxLayout(ctrl_box)
+
+        idle_row = QHBoxLayout()
+        idle_row.addWidget(QLabel("闲置自动释放:"))
+        self.idle_combo = QComboBox()
+        self.idle_combo.addItem("15 分钟", 15)
+        self.idle_combo.addItem("30 分钟", 30)
+        self.idle_combo.addItem("60 分钟", 60)
+        self.idle_combo.addItem("关闭", 0)
+        self.idle_combo.setCurrentIndex(1)  # 默认 30 分钟
+        idle_row.addWidget(self.idle_combo, stretch=1)
+        ctrl_lay.addLayout(idle_row)
+
+        self.idle_status_lbl = QLabel("⏳ 闲置倒计时：未连接实例")
+        self.idle_status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        ctrl_lay.addWidget(self.idle_status_lbl)
+
+        self.btn_unload_vram = QPushButton("🧹 一键释放云端 T4 显存")
+        self.btn_open_out_dir = QPushButton("📂 打开本地成片目录")
+        self.btn_stop_colab = QPushButton("🛑 停止并释放云端实例")
+        self.btn_stop_colab.setObjectName("DangerBtn")
+        ctrl_lay.addWidget(self.btn_unload_vram)
+        ctrl_lay.addWidget(self.btn_open_out_dir)
+        ctrl_lay.addWidget(self.btn_stop_colab)
+        left_lay.addWidget(ctrl_box)
+
+        left_lay.addStretch(1)
+        splitter.addWidget(left_panel)
+
+        # ==================== 中间区：4 大创作工作台 ====================
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_image_tab(), "🎨 AI 生图")
+        self.tabs.addTab(self._build_video_tab(), "🎬 AI 视频")
+        self.tabs.addTab(self._build_audio_tab(), "🎙️ 语音 & 克隆")
+        self.tabs.addTab(self._build_mux_tab(), "🎞️ 一键配音合成")
+        splitter.addWidget(self.tabs)
+
+        # ==================== 右侧栏：运行日志 + 本地成片库 ====================
+        right_panel = QWidget()
+        right_panel.setMinimumWidth(280)
+        right_panel.setMaximumWidth(360)
+        right_lay = QVBoxLayout(right_panel)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+
+        log_box = QGroupBox("运行日志")
+        log_lay = QVBoxLayout(log_box)
+        self.log_view = QTextEdit()
+        self.log_view.setReadOnly(True)
+        log_lay.addWidget(self.log_view)
+        btn_clear_log = QPushButton("清空日志")
+        btn_clear_log.clicked.connect(self.log_view.clear)
+        log_lay.addWidget(btn_clear_log)
+        btn_fetch_log = QPushButton("📥 拉取云端日志")
+        btn_fetch_log.clicked.connect(self.fetch_remote_log)
+        log_lay.addWidget(btn_fetch_log)
+        right_lay.addWidget(log_box, stretch=3)
+
+        hist_box = QGroupBox("本机历史成片（双击打开）")
+        hist_lay = QVBoxLayout(hist_box)
+        self.hist_list = QListWidget()
+        self.hist_list.itemDoubleClicked.connect(self._on_hist_double_click)
+        hist_lay.addWidget(self.hist_list)
+        btn_ref_hist = QPushButton("🔄 刷新成片列表")
+        btn_ref_hist.clicked.connect(self.refresh_history_list)
+        hist_lay.addWidget(btn_ref_hist)
+        right_lay.addWidget(hist_box, stretch=2)
+
+        splitter.addWidget(right_panel)
+        splitter.setSizes([300, 760, 310])
+
+        # 事件绑定
+        self.node_combo.currentIndexChanged.connect(self._on_node_changed)
+        self.kaggle_nb_input.editingFinished.connect(self._save_settings)
+        self.btn_refresh_auth.clicked.connect(self.refresh_auth_status)
+        self.btn_bind_auth.clicked.connect(self.start_oauth_bind)
+        self.btn_wake_t4.clicked.connect(self.start_wake_t4)
+        self.btn_wake_kaggle.clicked.connect(self.start_wake_kaggle)
+        self.btn_open_kaggle_web.clicked.connect(self.open_kaggle_web)
+        self.btn_cleanup_kaggle.clicked.connect(self.cleanup_kaggle_queued)
+        self.btn_copy_kaggle_cell.clicked.connect(self.copy_kaggle_launcher_cell)
+        self.btn_locate_kaggle_ipynb.clicked.connect(
+            lambda: subprocess.Popen(["explorer", "/select,", str(KAGGLE_NOTEBOOK_IPYNB)])
+        )
+        self.btn_bind_kaggle_json.clicked.connect(self.bind_kaggle_json)
+        self.btn_locate_server_py.clicked.connect(
+            lambda: subprocess.Popen(["explorer", "/select,", str(SERVER_PY)])
+        )
+        self.btn_connect.clicked.connect(self.connect_gradio)
+        self.btn_open_webui.clicked.connect(self.open_webui_browser)
+        self.btn_open_colab_web.clicked.connect(lambda: open_path_in_os("https://colab.research.google.com/"))
+        self.btn_locate_ipynb.clicked.connect(
+            lambda: subprocess.Popen(["explorer", "/select,", str(NOTEBOOK_IPYNB)])
+        )
+        self.btn_unload_vram.clicked.connect(self.unload_remote_vram)
+        self.btn_open_out_dir.clicked.connect(lambda: open_path_in_os(LOCAL_OUT_ROOT))
+        self.btn_stop_colab.clicked.connect(lambda: self.stop_all_colab(auto_triggered=False))
+        self.idle_combo.currentIndexChanged.connect(self._on_idle_setting_changed)
+
+    def _build_image_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+
+        form = QFormLayout()
+        self.img_model = QComboBox()
+        self.img_model.addItems(
+            [
+                "RealVisXL V5.0 Lightning (写实摄影极速 · 6步 · T4推荐)",
+                "Animagine XL 4.0 (二次元/日漫插画 · 25步)",
+                "Z-Image-Turbo (4-bit · 中英文/海报极强 · 9步 · 较慢)",
+                "FLUX.1-schnell (4-bit NF4 · 开源旗舰极速 · 4步)",
+                "FLUX.1-dev (4-bit NF4 · 顶级画质 · 24步 · 需HF Token)",
+                "Juggernaut X v10 (电影级写实大片 · 28步)",
+                "Kolors 可图 (FP16 · 原生中文/国潮写实 · 25步)",
+            ]
+        )
+        form.addRow("生图模型:", self.img_model)
+
+        self.img_ratio = QComboBox()
+        self.img_ratio.addItems(
+            [
+                "3:4 竖版海报 (768 × 1024)",
+                "1:1 方形 (1024 × 1024)",
+                "16:9 横屏 (1024 × 576)",
+                "9:16 竖屏壁纸/短视频 (576 × 1024)",
+                "4:3 横版配图 (1024 × 768)",
+                "快速预览 (768 × 768)",
+            ]
+        )
+        form.addRow("画幅比例:", self.img_ratio)
+
+        param_row = QHBoxLayout()
+        self.img_steps = QSpinBox()
+        self.img_steps.setRange(4, 40)
+        self.img_steps.setValue(6)
+        self.img_cfg = QDoubleSpinBox()
+        self.img_cfg.setRange(0.0, 12.0)
+        self.img_cfg.setSingleStep(0.5)
+        self.img_cfg.setValue(1.8)
+        self.img_rand = QCheckBox("随机种子")
+        self.img_rand.setChecked(True)
+        param_row.addWidget(QLabel("步数:"))
+        param_row.addWidget(self.img_steps)
+        param_row.addWidget(QLabel("CFG:"))
+        param_row.addWidget(self.img_cfg)
+        param_row.addWidget(self.img_rand)
+        form.addRow("采样参数:", param_row)
+        lay.addLayout(form)
+
+        # 一键模板按钮
+        preset_row = QHBoxLayout()
+        p1 = QPushButton("模板: 汉服中文海报")
+        p2 = QPushButton("模板: 写实电影人像")
+        p3 = QPushButton("模板: 赛博二次元")
+        p4 = QPushButton("模板: FLUX极速大片")
+        p5 = QPushButton("模板: Kolors中文国潮")
+        p1.clicked.connect(
+            lambda: self._fill_img_preset(
+                2,
+                "电影级写实摄影，一位身穿红色刺绣汉服的中国年轻女子站在西安大雁塔夜景前，手持折扇，灯笼暖光映照面部，海报顶部有精致金色书法字「长安夜」，超高清细节",
+                "",
+            )
+        )
+        p2.clicked.connect(
+            lambda: self._fill_img_preset(
+                0,
+                "Cinematic editorial portrait photography of a young woman in a cozy rainy Tokyo cafe at night, warm tungsten bokeh lights, 85mm lens, f/1.4, natural skin texture",
+                "low quality, blurry, deformed, cartoon, watermark",
+            )
+        )
+        p3.clicked.connect(
+            lambda: self._fill_img_preset(
+                1,
+                "masterpiece, best quality, 1girl, silver hair, cyberpunk jacket, standing on neon rooftop overlooking rainy city at night, glowing holograms",
+                "lowres, bad anatomy, bad hands, worst quality, blurry",
+            )
+        )
+        p4.clicked.connect(
+            lambda: self._fill_img_preset(
+                3,
+                "Cinematic macro photography of a crystal glass mechanical watch resting on dark volcanic moss, dramatic studio rim light, razor sharp focus, 8k editorial commercial shoot",
+                "",
+            )
+        )
+        p5.clicked.connect(
+            lambda: self._fill_img_preset(
+                6,
+                "国潮电影级写实人像，江南水乡清晨薄雾中的古风少女撑油纸伞走过青石板桥，柔美晨光穿透柳枝，皮肤质感真实细腻，85mm大光圈浅景深",
+                "模糊，低画质，畸形手指，水印",
+            )
+        )
+        preset_row.addWidget(p1)
+        preset_row.addWidget(p2)
+        preset_row.addWidget(p3)
+        preset_row.addWidget(p4)
+        preset_row.addWidget(p5)
+        lay.addLayout(preset_row)
+
+        self.img_prompt = QTextEdit()
+        self.img_prompt.setPlaceholderText("输入画面提示词（Z-Image-Turbo 直接写中文和海报文字即可）...")
+        self.img_prompt.setMaximumHeight(95)
+        self.img_neg = QLineEdit("low quality, blurry, deformed, watermark")
+        lay.addWidget(QLabel("画面提示词 (Prompt):"))
+        lay.addWidget(self.img_prompt)
+        lay.addWidget(QLabel("反向提示词 (Negative Prompt):"))
+        lay.addWidget(self.img_neg)
+
+        btn_row = QHBoxLayout()
+        self.btn_gen_img = QPushButton("✨ 一键生成图片")
+        self.btn_gen_img.setObjectName("PrimaryBtn")
+        self.btn_gen_img.setMinimumHeight(38)
+        self.btn_send_img_i2v = QPushButton("➡️ 发送至「图生视频 I2V」")
+        btn_row.addWidget(self.btn_gen_img, stretch=2)
+        btn_row.addWidget(self.btn_send_img_i2v, stretch=1)
+        lay.addLayout(btn_row)
+
+        self.img_preview = QLabel("生成后的图片将在此高清预览并自动保存到本机")
+        self.img_preview.setAlignment(Qt.AlignCenter)
+        self.img_preview.setMinimumHeight(280)
+        self.img_preview.setStyleSheet("background-color: #0b1120; border: 1px dashed #334155; border-radius: 8px;")
+        lay.addWidget(self.img_preview, stretch=1)
+
+        self.img_model.currentIndexChanged.connect(self._on_img_model_changed)
+        self.btn_gen_img.clicked.connect(self.run_generate_image)
+        self.btn_send_img_i2v.clicked.connect(self.send_image_to_i2v)
+        return w
+
+    def _build_video_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+
+        form = QFormLayout()
+        self.vid_model = QComboBox()
+        self.vid_model.addItems(
+            [
+                "Wan2.1-T2V-1.3B (阿里万相 · 中/英文文生视频)",
+                "LTX-Video 2B (文生视频 · 快速出片)",
+                "LTX-Video 2B (首帧图生视频 · I2V)",
+            ]
+        )
+        form.addRow("视频模型:", self.vid_model)
+
+        self.vid_res = QComboBox()
+        self.vid_res.addItems(
+            [
+                "640 × 384 (16:9 省显存快速 · T4 推荐)",
+                "832 × 480 (16:9 480P 标准高清)",
+                "384 × 640 (9:16 竖屏短视频 · T4 推荐)",
+                "480 × 832 (9:16 480P 竖屏高清)",
+                "512 × 512 (1:1 方形)",
+            ]
+        )
+        form.addRow("分辨率:", self.vid_res)
+
+        pr = QHBoxLayout()
+        self.vid_frames = QSpinBox()
+        self.vid_frames.setRange(17, 81)
+        self.vid_frames.setValue(33)
+        self.vid_fps = QSpinBox()
+        self.vid_fps.setRange(12, 30)
+        self.vid_fps.setValue(16)
+        self.vid_steps = QSpinBox()
+        self.vid_steps.setRange(15, 50)
+        self.vid_steps.setValue(28)
+        self.vid_cfg = QDoubleSpinBox()
+        self.vid_cfg.setRange(1.0, 9.0)
+        self.vid_cfg.setValue(5.0)
+        pr.addWidget(QLabel("帧数:"))
+        pr.addWidget(self.vid_frames)
+        pr.addWidget(QLabel("FPS:"))
+        pr.addWidget(self.vid_fps)
+        pr.addWidget(QLabel("步数:"))
+        pr.addWidget(self.vid_steps)
+        pr.addWidget(QLabel("CFG:"))
+        pr.addWidget(self.vid_cfg)
+        form.addRow("视频参数:", pr)
+
+        i2v_row = QHBoxLayout()
+        self.vid_init_path = QLineEdit()
+        self.vid_init_path.setPlaceholderText("图生视频 (I2V) 首帧图片路径，可留空")
+        btn_pick_i2v = QPushButton("选择图片")
+        btn_pick_i2v.clicked.connect(lambda: self._pick_file(self.vid_init_path, "Images (*.png *.jpg *.jpeg *.webp)"))
+        i2v_row.addWidget(self.vid_init_path)
+        i2v_row.addWidget(btn_pick_i2v)
+        form.addRow("首帧参考图:", i2v_row)
+        lay.addLayout(form)
+
+        preset_row = QHBoxLayout()
+        vp1 = QPushButton("模板: 橘猫海滩(Wan中文)")
+        vp2 = QPushButton("模板: 赛博夜景航拍(LTX)")
+        vp1.clicked.connect(
+            lambda: (
+                self.vid_model.setCurrentIndex(0),
+                self.vid_prompt.setPlainText(
+                    "一只可爱的橘猫戴着小太阳镜坐在海边沙滩椅上，海浪轻轻拍打沙滩，夕阳金光洒满海面，镜头缓慢推近，电影级质感，自然动态"
+                ),
+            )
+        )
+        vp2.clicked.connect(
+            lambda: (
+                self.vid_model.setCurrentIndex(1),
+                self.vid_prompt.setPlainText(
+                    "A cinematic drone tracking shot gliding over a glowing cyberpunk neon street in the rain at night, reflections shimmering on wet asphalt, photorealistic"
+                ),
+            )
+        )
+        preset_row.addWidget(vp1)
+        preset_row.addWidget(vp2)
+        lay.addLayout(preset_row)
+
+        self.vid_prompt = QTextEdit()
+        self.vid_prompt.setPlaceholderText("输入视频画面与运镜描述（Wan2.1 支持中文，LTX 推荐英文）...")
+        self.vid_prompt.setMaximumHeight(105)
+        self.vid_neg = QLineEdit("worst quality, blurry, jittery, distorted, watermark")
+        lay.addWidget(QLabel("视频提示词:"))
+        lay.addWidget(self.vid_prompt)
+        lay.addWidget(QLabel("反向提示词:"))
+        lay.addWidget(self.vid_neg)
+
+        self.btn_gen_vid = QPushButton("🎬 开始生成视频（约需 1~4 分钟）")
+        self.btn_gen_vid.setObjectName("PrimaryBtn")
+        self.btn_gen_vid.setMinimumHeight(40)
+        lay.addWidget(self.btn_gen_vid)
+
+        out_row = QHBoxLayout()
+        self.vid_out_lbl = QLabel("尚未生成视频")
+        self.vid_out_lbl.setWordWrap(True)
+        self.btn_play_vid = QPushButton("▶ 播放视频")
+        self.btn_send_vid_mux = QPushButton("➡️ 发送至「配音合成」")
+        self.btn_play_vid.setEnabled(False)
+        self.btn_send_vid_mux.setEnabled(False)
+        out_row.addWidget(self.vid_out_lbl, stretch=2)
+        out_row.addWidget(self.btn_play_vid)
+        out_row.addWidget(self.btn_send_vid_mux)
+        lay.addLayout(out_row)
+        lay.addStretch(1)
+
+        self.vid_model.currentIndexChanged.connect(self._on_vid_model_changed)
+        self.btn_gen_vid.clicked.connect(self.run_generate_video)
+        self.btn_play_vid.clicked.connect(lambda: self.last_vid_path and open_path_in_os(self.last_vid_path))
+        self.btn_send_vid_mux.clicked.connect(self.send_video_to_mux)
+        return w
+
+    def _build_audio_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+
+        self.aud_subtabs = QTabWidget()
+
+        # Tab 0: Edge-TTS
+        t_edge = QWidget()
+        el = QFormLayout(t_edge)
+        self.edge_voice = QComboBox()
+        self.edge_voice.addItems(
+            [
+                "晓晓 · 温暖自然女声 (中文普通话)",
+                "云希 · 阳光青年男声 (中文普通话)",
+                "云扬 · 专业新闻男声 (中文普通话)",
+                "晓伊 · 活泼可爱女声 (中文普通话)",
+                "晓北 · 东北幽默女声 (中文方言)",
+                "晓臻 · 温柔台湾女声 (台湾国语)",
+                "晓曼 · 粤语女声 (香港粤语)",
+                "Aria · 自然美式女声 (English)",
+                "Guy · 磁性美式男声 (English)",
+            ]
+        )
+        self.edge_text = QTextEdit("欢迎使用 EasyColab 免费 T4 桌面创作工作台，一键生成高清图片、创意视频和自然语音配音！")
+        self.edge_text.setMaximumHeight(90)
+        self.edge_rate = QSpinBox()
+        self.edge_rate.setRange(-50, 50)
+        self.edge_rate.setValue(0)
+        self.btn_edge = QPushButton("⚡ 1 秒生成主播配音（0 显存占用）")
+        self.btn_edge.setObjectName("PrimaryBtn")
+        el.addRow("主播音色:", self.edge_voice)
+        el.addRow("配音文案:", self.edge_text)
+        el.addRow("语速调节(%):", self.edge_rate)
+        el.addRow(self.btn_edge)
+        self.aud_subtabs.addTab(t_edge, "⚡ Edge-TTS 主播")
+
+        # Tab 1: F5-TTS
+        t_f5 = QWidget()
+        fl = QFormLayout(t_f5)
+        ref_row = QHBoxLayout()
+        self.f5_ref_path = QLineEdit()
+        self.f5_ref_path.setPlaceholderText("选择 3~10 秒清晰人声音频 (.wav / .mp3)")
+        btn_pick_ref = QPushButton("选择参考音")
+        btn_pick_ref.clicked.connect(lambda: self._pick_file(self.f5_ref_path, "Audio (*.wav *.mp3 *.m4a *.flac)"))
+        ref_row.addWidget(self.f5_ref_path)
+        ref_row.addWidget(btn_pick_ref)
+        self.f5_ref_text = QLineEdit()
+        self.f5_ref_text.setPlaceholderText("参考音频里说的话（可留空自动识别）")
+        self.f5_gen_text = QTextEdit()
+        self.f5_gen_text.setPlaceholderText("输入想让克隆声音念出的新台词（支持中英文混排）...")
+        self.f5_gen_text.setMaximumHeight(90)
+        self.btn_f5 = QPushButton("🔥 F5-TTS 一键克隆并合成语音")
+        self.btn_f5.setObjectName("PrimaryBtn")
+        fl.addRow("参考音频:", ref_row)
+        fl.addRow("参考文本:", self.f5_ref_text)
+        fl.addRow("合成台词:", self.f5_gen_text)
+        fl.addRow(self.btn_f5)
+        self.aud_subtabs.addTab(t_f5, "🔥 F5-TTS 克隆")
+
+        # Tab 2: GPT-SoVITS
+        t_gsv = QWidget()
+        gl = QFormLayout(t_gsv)
+        gsv_ref_row = QHBoxLayout()
+        self.gsv_ref_path = QLineEdit()
+        self.gsv_ref_path.setPlaceholderText("选择 3~10 秒清晰参考音频 (.wav / .mp3)")
+        btn_pick_gsv = QPushButton("选择参考音")
+        btn_pick_gsv.clicked.connect(lambda: self._pick_file(self.gsv_ref_path, "Audio (*.wav *.mp3 *.m4a *.flac)"))
+        gsv_ref_row.addWidget(self.gsv_ref_path)
+        gsv_ref_row.addWidget(btn_pick_gsv)
+
+        gsv_lang_row = QHBoxLayout()
+        self.gsv_prompt_lang = QComboBox()
+        self.gsv_prompt_lang.addItems(["zh", "en", "ja", "yue", "ko"])
+        self.gsv_text_lang = QComboBox()
+        self.gsv_text_lang.addItems(["zh", "en", "ja", "yue", "ko", "all_zh", "auto"])
+        gsv_lang_row.addWidget(QLabel("参考语种:"))
+        gsv_lang_row.addWidget(self.gsv_prompt_lang)
+        gsv_lang_row.addWidget(QLabel("目标语种:"))
+        gsv_lang_row.addWidget(self.gsv_text_lang)
+
+        self.gsv_prompt_text = QLineEdit()
+        self.gsv_prompt_text.setPlaceholderText("参考音频里说的话（建议填写以提高相似度）")
+        self.gsv_gen_text = QTextEdit()
+        self.gsv_gen_text.setPlaceholderText("输入想让 GPT-SoVITS 念出的新台词...")
+        self.gsv_gen_text.setMaximumHeight(90)
+        self.btn_gsv = QPushButton("🎭 GPT-SoVITS 一键克隆合成")
+        self.btn_gsv.setObjectName("PrimaryBtn")
+        gl.addRow("参考音频:", gsv_ref_row)
+        gl.addRow("语种设置:", gsv_lang_row)
+        gl.addRow("参考文本:", self.gsv_prompt_text)
+        gl.addRow("合成台词:", self.gsv_gen_text)
+        gl.addRow(self.btn_gsv)
+        self.aud_subtabs.addTab(t_gsv, "🎭 GPT-SoVITS")
+
+        # Tab 3: IndexTTS-2
+        t_idx = QWidget()
+        il = QFormLayout(t_idx)
+        idx_ref_row = QHBoxLayout()
+        self.idx_ref_path = QLineEdit()
+        self.idx_ref_path.setPlaceholderText("选择 3~10 秒清晰参考音频 (.wav / .mp3)")
+        btn_pick_idx = QPushButton("选择参考音")
+        btn_pick_idx.clicked.connect(lambda: self._pick_file(self.idx_ref_path, "Audio (*.wav *.mp3 *.m4a *.flac)"))
+        idx_ref_row.addWidget(self.idx_ref_path)
+        idx_ref_row.addWidget(btn_pick_idx)
+        self.idx_gen_text = QTextEdit()
+        self.idx_gen_text.setPlaceholderText("输入中文、英文或长段旁白解说（IndexTTS-2 停顿/重音极其自然）...")
+        self.idx_gen_text.setMaximumHeight(90)
+        self.idx_emo_text = QLineEdit()
+        self.idx_emo_text.setPlaceholderText("可选情感提示词：如 温柔叙事 / 激动兴奋 / 悲伤低沉")
+        self.btn_indextts = QPushButton("🎯 IndexTTS-2 一键克隆合成（双卡自动放 GPU1）")
+        self.btn_indextts.setObjectName("PrimaryBtn")
+        il.addRow("参考音频:", idx_ref_row)
+        il.addRow("合成台词:", self.idx_gen_text)
+        il.addRow("情感风格:", self.idx_emo_text)
+        il.addRow(self.btn_indextts)
+        self.aud_subtabs.addTab(t_idx, "🎯 IndexTTS-2")
+
+        # Tab 4: CosyVoice 2 (0.5B)
+        t_cv = QWidget()
+        cl = QFormLayout(t_cv)
+        cv_ref_row = QHBoxLayout()
+        self.cv_ref_path = QLineEdit()
+        self.cv_ref_path.setPlaceholderText("选择 3~10 秒清晰参考音频 (.wav / .mp3)")
+        btn_pick_cv = QPushButton("选择参考音")
+        btn_pick_cv.clicked.connect(lambda: self._pick_file(self.cv_ref_path, "Audio (*.wav *.mp3 *.m4a *.flac)"))
+        cv_ref_row.addWidget(self.cv_ref_path)
+        cv_ref_row.addWidget(btn_pick_cv)
+        self.cv_prompt_text = QLineEdit()
+        self.cv_prompt_text.setPlaceholderText("参考音频原话文本（指令模式可留空）")
+        self.cv_gen_text = QTextEdit()
+        self.cv_gen_text.setPlaceholderText("输入要合成的台词...")
+        self.cv_gen_text.setMaximumHeight(85)
+        self.cv_instruct_text = QLineEdit()
+        self.cv_instruct_text.setPlaceholderText("可选情感/方言指令：如 用四川话说 / 用开心激动的语气说")
+        self.cv_speed = QDoubleSpinBox()
+        self.cv_speed.setRange(0.6, 1.5)
+        self.cv_speed.setSingleStep(0.05)
+        self.cv_speed.setValue(1.0)
+        self.btn_cosyvoice = QPushButton("🗣️ CosyVoice 2 一键合成（双卡自动放 GPU1）")
+        self.btn_cosyvoice.setObjectName("PrimaryBtn")
+        cl.addRow("参考音频:", cv_ref_row)
+        cl.addRow("参考文本:", self.cv_prompt_text)
+        cl.addRow("合成台词:", self.cv_gen_text)
+        cl.addRow("情感/方言:", self.cv_instruct_text)
+        cl.addRow("语速倍率:", self.cv_speed)
+        cl.addRow(self.btn_cosyvoice)
+        self.aud_subtabs.addTab(t_cv, "🗣️ CosyVoice 2")
+
+        lay.addWidget(self.aud_subtabs)
+
+        aud_out_row = QHBoxLayout()
+        self.aud_out_lbl = QLabel("尚未生成音频")
+        self.aud_out_lbl.setWordWrap(True)
+        self.btn_play_aud = QPushButton("▶ 试听音频")
+        self.btn_send_aud_mux = QPushButton("➡️ 发送至「配音合成」")
+        self.btn_play_aud.setEnabled(False)
+        self.btn_send_aud_mux.setEnabled(False)
+        aud_out_row.addWidget(self.aud_out_lbl, stretch=2)
+        aud_out_row.addWidget(self.btn_play_aud)
+        aud_out_row.addWidget(self.btn_send_aud_mux)
+        lay.addLayout(aud_out_row)
+
+        self.btn_edge.clicked.connect(self.run_edge_tts)
+        self.btn_f5.clicked.connect(self.run_f5_tts)
+        self.btn_gsv.clicked.connect(self.run_gpt_sovits)
+        self.btn_indextts.clicked.connect(self.run_indextts2)
+        self.btn_cosyvoice.clicked.connect(self.run_cosyvoice2)
+        self.btn_play_aud.clicked.connect(lambda: self.last_aud_path and open_path_in_os(self.last_aud_path))
+        self.btn_send_aud_mux.clicked.connect(self.send_audio_to_mux)
+        return w
+
+    def _build_mux_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.addWidget(QLabel("将无声 AI 视频 + 克隆/主播配音 + 可选背景音乐 (BGM) 一键合成为有声 MP4 成品。"))
+
+        form = QFormLayout()
+        r1 = QHBoxLayout()
+        self.mux_vid_path = QLineEdit()
+        b1 = QPushButton("选择视频")
+        b1.clicked.connect(lambda: self._pick_file(self.mux_vid_path, "Video (*.mp4 *.mov *.webm)"))
+        r1.addWidget(self.mux_vid_path)
+        r1.addWidget(b1)
+        form.addRow("输入视频:", r1)
+
+        r2 = QHBoxLayout()
+        self.mux_voice_path = QLineEdit()
+        b2 = QPushButton("选择配音")
+        b2.clicked.connect(lambda: self._pick_file(self.mux_voice_path, "Audio (*.wav *.mp3 *.m4a)"))
+        r2.addWidget(self.mux_voice_path)
+        r2.addWidget(b2)
+        form.addRow("人声配音:", r2)
+
+        r3 = QHBoxLayout()
+        self.mux_bgm_path = QLineEdit()
+        self.mux_bgm_path.setPlaceholderText("可选")
+        b3 = QPushButton("选择 BGM")
+        b3.clicked.connect(lambda: self._pick_file(self.mux_bgm_path, "Audio (*.wav *.mp3 *.m4a)"))
+        r3.addWidget(self.mux_bgm_path)
+        r3.addWidget(b3)
+        form.addRow("背景音乐:", r3)
+
+        vr = QHBoxLayout()
+        self.mux_vvol = QDoubleSpinBox()
+        self.mux_vvol.setRange(0.0, 2.0)
+        self.mux_vvol.setSingleStep(0.1)
+        self.mux_vvol.setValue(1.0)
+        self.mux_bvol = QDoubleSpinBox()
+        self.mux_bvol.setRange(0.0, 1.5)
+        self.mux_bvol.setSingleStep(0.05)
+        self.mux_bvol.setValue(0.25)
+        self.mux_loop = QCheckBox("配音更长时自动循环视频")
+        self.mux_loop.setChecked(True)
+        vr.addWidget(QLabel("人声音量:"))
+        vr.addWidget(self.mux_vvol)
+        vr.addWidget(QLabel("BGM音量:"))
+        vr.addWidget(self.mux_bvol)
+        vr.addWidget(self.mux_loop)
+        form.addRow("混音选项:", vr)
+        lay.addLayout(form)
+
+        self.btn_mux = QPushButton("🎬 一键合成有声视频 (MP4)")
+        self.btn_mux.setObjectName("PrimaryBtn")
+        self.btn_mux.setMinimumHeight(40)
+        lay.addWidget(self.btn_mux)
+
+        mr = QHBoxLayout()
+        self.mux_out_lbl = QLabel("尚未合成有声成品")
+        self.mux_out_lbl.setWordWrap(True)
+        self.btn_play_mux = QPushButton("▶ 播放有声成品")
+        self.btn_play_mux.setEnabled(False)
+        mr.addWidget(self.mux_out_lbl, stretch=2)
+        mr.addWidget(self.btn_play_mux)
+        lay.addLayout(mr)
+        lay.addStretch(1)
+
+        self.btn_mux.clicked.connect(self.run_mux_av)
+        self.btn_play_mux.clicked.connect(lambda: self.last_mux_path and open_path_in_os(self.last_mux_path))
+        return w
+
+    # ------------------------------------------------------------------
+    # 辅助与设置
+    # ------------------------------------------------------------------
+    def log(self, msg: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
+        self.log_view.append(line)
+        # 落盘：窗口关闭/日志被滚动覆盖后，排查故障时日志不会凭空消失
+        try:
+            with open(LOCAL_LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    def fetch_remote_log(self):
+        """从云端拉取完整运行日志（含 traceback），排查生图失败用。"""
+        if not self._require_client():
+            return
+        w = CallableWorker(lambda: self.client.predict(200, api_name="/get_recent_log"))
+        w.succeeded.connect(lambda txt: self.log(f"📥 远端日志：\n{txt}"))
+        w.failed.connect(lambda e: self.log(f"❌ 拉取远端日志失败：{e}"))
+        self._launch_worker(w)
+
+    def _pick_file(self, target_edit: QLineEdit, filt: str):
+        path, _ = QFileDialog.getOpenFileName(self, "选择文件", str(LOCAL_OUT_ROOT), filt)
+        if path:
+            target_edit.setText(path)
+
+    def _fill_img_preset(self, idx: int, prompt: str, neg: str):
+        self.img_model.setCurrentIndex(idx)
+        self.img_prompt.setPlainText(prompt)
+        self.img_neg.setText(neg)
+
+    def _on_img_model_changed(self, idx: int):
+        presets = [
+            (6, 1.8),    # RealVisXL Lightning
+            (25, 5.5),   # Animagine XL 4.0
+            (9, 0.0),    # Z-Image-Turbo
+            (4, 0.0),    # FLUX.1-schnell
+            (24, 3.5),   # FLUX.1-dev
+            (28, 5.0),   # Juggernaut X v10
+            (25, 5.0),   # Kolors
+        ]
+        if 0 <= idx < len(presets):
+            steps, cfg = presets[idx]
+            self.img_steps.setValue(steps)
+            self.img_cfg.setValue(cfg)
+
+    def _on_vid_model_changed(self, idx: int):
+        presets = [(16, 28, 5.0), (24, 28, 3.0), (24, 28, 3.0)]
+        fps, steps, cfg = presets[idx]
+        self.vid_fps.setValue(fps)
+        self.vid_steps.setValue(steps)
+        self.vid_cfg.setValue(cfg)
+
+    def _node_display_name(self, node_key: Optional[str] = None) -> str:
+        k = node_key or self.active_node
+        if k == "kaggle":
+            return "Kaggle 双卡 T4×2"
+        if k == "custom":
+            return "自定义算力节点"
+        return "Colab 免费 T4"
+
+    def _on_node_changed(self, idx: int):
+        prev_node = self.active_node
+        self.node_urls[prev_node] = self.url_input.text().strip()
+        new_node = self.node_combo.currentData() or "colab"
+        self.active_node = new_node
+        self.node_stack.setCurrentIndex(idx)
+        self.url_input.setText(self.node_urls.get(new_node, ""))
+        self.client = None
+        self.gradio_url = ""
+        self.conn_state_lbl.setText(f"⚪ 已切换至 {self._node_display_name(new_node)}（请连接服务端）")
+        self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+        self._save_settings()
+        self.log(f"🔀 已切换算力节点：{self._node_display_name(new_node)}")
+
+    def open_kaggle_web(self):
+        url = (self.kaggle_nb_input.text().strip() or DEFAULT_KAGGLE_NB_URL).strip()
+        self.kaggle_nb_url = url
+        self._save_settings()
+        open_path_in_os(url)
+
+    def _build_kaggle_launcher_cell(self) -> str:
+        app_bytes = SERVER_PY.read_text(encoding="utf-8").encode("utf-8")
+        b64_payload = base64.b64encode(zlib.compress(app_bytes, 9)).decode("ascii")
+        lines = [
+            "# EasyColab-T4 Studio · Kaggle T4x2 一键启动 Cell（不修改原有 ComfyUI 环境）",
+            "import base64, os, subprocess, sys, zlib",
+            f"_PAYLOAD = {b64_payload!r}",
+            "_APP_PATH = '/kaggle/working/easycolab_t4_app.py'",
+            "os.makedirs('/kaggle/working', exist_ok=True)",
+            "with open(_APP_PATH, 'wb') as _f:",
+            "    _f.write(zlib.decompress(base64.b64decode(_PAYLOAD)))",
+            "print('✅ 已写入服务端脚本:', _APP_PATH)",
+            "subprocess.run('which ffmpeg >/dev/null 2>&1 || (apt-get -qq update && apt-get -qq -y install ffmpeg >/dev/null 2>&1)', shell=True, check=False)",
+            "_need = False",
+            "for _mod in ('diffusers', 'bitsandbytes', 'sdnq', 'edge_tts', 'gradio', 'hf_transfer'):",
+            "    try:",
+            "        __import__(_mod)",
+            "    except ImportError:",
+            "        _need = True",
+            "        break",
+            "if _need:",
+            "    print('📦 首次运行，正在安装 EasyColab 引擎依赖（约 1~2 分钟）...')",
+            "    subprocess.run([",
+            "        sys.executable, '-m', 'pip', 'install', '-q', '-U',",
+            "        'git+https://github.com/huggingface/diffusers.git',",
+            "        'transformers', 'accelerate', 'bitsandbytes', 'sdnq',",
+            "        'huggingface_hub', 'hf_transfer', 'ftfy', 'sentencepiece',",
+            "        'imageio', 'imageio-ffmpeg', 'av', 'psutil', 'gradio', 'edge-tts',",
+            "    ], check=True)",
+            "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'f5-tts'], check=False)",
+            "print('🚀 正在启动 EasyColab-T4 Studio（请等待下方出现 gradio.live 链接）...')",
+            "subprocess.run([sys.executable, '-u', _APP_PATH], cwd='/kaggle/working', check=True)",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def copy_kaggle_launcher_cell(self):
+        try:
+            code = self._build_kaggle_launcher_cell()
+            QApplication.clipboard().setText(code)
+            self.log("📋 已复制 Kaggle 一键启动 Cell 代码到剪贴板（不覆盖 ComfyUI）。")
+            QMessageBox.information(
+                self,
+                "已复制启动代码",
+                "已把 Kaggle T4×2 一键启动代码复制到剪贴板！\n\n"
+                "3 步即可启动（不影响现有 ComfyUI）：\n"
+                "1. 点击上方「🌐 打开 Kaggle 控制台」（确认右侧 Accelerator 为 GPU T4 x2 且 Internet 开启）。\n"
+                "2. 在笔记本末尾新建一个 Code Cell，直接粘贴（Ctrl+V）并点击运行。\n"
+                "3. 等输出出现 https://xxxx.gradio.live 后，复制到左侧「当前节点服务连接」点击「连接服务」即可！",
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "生成启动代码失败", str(e))
+
+    def refresh_kaggle_status(self):
+        if (not IS_FROZEN) and (not KAGGLE_BRIDGE_PY.is_file()):
+            return
+
+        def _check():
+            res = subprocess.run(
+                build_bridge_cmd("kaggle", ["status"]),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                **_SUBPROC_KWARGS,
+            )
+            return json.loads(res.stdout.strip().splitlines()[-1])
+
+        w = CallableWorker(_check)
+        w.succeeded.connect(self._on_kaggle_status_ok)
+        w.failed.connect(lambda e: self.kaggle_auth_lbl.setText(f"ℹ️ 网页端可直接启动（token 检测异常: {e}）"))
+        self._launch_worker(w)
+
+    def _extract_kaggle_username(self) -> str:
+        url = self.kaggle_nb_input.text().strip()
+        m = re.search(r"kaggle\.com/code/([^/]+)/", url)
+        return m.group(1).strip() if m else ""
+
+    def start_wake_kaggle(self):
+        self.btn_wake_kaggle.setEnabled(False)
+        self.log("🚀 开始同步最新服务端到 Kaggle 并开启自动回传连接（绕开批处理长队列）...")
+        args = ["wake_kaggle", "--app-py", str(SERVER_PY), "--mode", "interactive"]
+        uname = self._extract_kaggle_username()
+        if uname:
+            args += ["--username", uname]
+        w = SubprocessStreamWorker(args, bridge="kaggle")
+        w.log_line.connect(self.log)
+        w.open_url.connect(open_path_in_os)
+        w.finished_ok.connect(self._on_wake_kaggle_ok)
+        w.failed.connect(self._on_wake_kaggle_fail)
+        self._launch_worker(w)
+
+    def cleanup_kaggle_queued(self):
+        self.btn_cleanup_kaggle.setEnabled(False)
+        self.log("🧹 正在清理 Kaggle 云端排队中的 EasyColab 临时任务...")
+        uname = self._extract_kaggle_username()
+
+        def _clean():
+            cmd = build_bridge_cmd("kaggle", ["cleanup_queued"] + (["--username", uname] if uname else []))
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", **_SUBPROC_KWARGS)
+            return json.loads(res.stdout.strip().splitlines()[-1])
+
+        def _done(d: dict):
+            self.btn_cleanup_kaggle.setEnabled(True)
+            if not d.get("ok"):
+                self.log(f"❌ 清理失败：{d.get('error', '未知错误')}")
+                return
+            deleted = d.get("deleted") or []
+            errors = d.get("errors") or []
+            if deleted:
+                self.log(f"✅ 已清理并移除 Kaggle 排队任务：{', '.join(deleted)}")
+            else:
+                self.log("ℹ️ 当前没有排队中的 EasyColab 临时任务；若仍排队请检查网页端是否开着交互式笔记本。")
+            for er in errors:
+                self.log(f"⚠️ 移除 {er.get('ref')} 失败：{er.get('error')}")
+
+        def _fail(e: str):
+            self.btn_cleanup_kaggle.setEnabled(True)
+            self.log(f"❌ 清理排队任务异常：{e}")
+
+        w = CallableWorker(_clean)
+        w.succeeded.connect(_done)
+        w.failed.connect(_fail)
+        self._launch_worker(w)
+
+    def _on_wake_kaggle_ok(self, url: str):
+        self.btn_wake_kaggle.setEnabled(True)
+        if url.startswith("http"):
+            self.url_input.setText(url)
+            self._save_settings()
+            self.log(f"✅ Kaggle T4×2 唤醒成功！公网链接：{url}")
+            self.connect_gradio()
+        else:
+            self.log("⚠️ 未获取到 gradio.live 链接，请查看上方日志。")
+
+    def _on_wake_kaggle_fail(self, err: str):
+        self.btn_wake_kaggle.setEnabled(True)
+        self.log(f"❌ Kaggle 自动唤醒失败：{err}")
+        if "Token" in err or "kaggle.json" in err:
+            ans = QMessageBox.question(
+                self,
+                "需要绑定 Kaggle API Token",
+                f"{err}\n\n是否现在打开 Kaggle 设置页获取 API Token？",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ans == QMessageBox.Yes:
+                open_path_in_os("https://www.kaggle.com/settings")
+        else:
+            QMessageBox.information(
+                self,
+                "Kaggle 唤醒提示",
+                f"自动唤醒返回：\n{err}\n\n"
+                "💡 您也可以点击「📋 复制一键启动 Cell」，在 Kaggle 网页端直接运行后粘贴 gradio.live 链接连接。",
+            )
+
+    def _on_kaggle_status_ok(self, data: dict):
+        if data.get("configured"):
+            uname = data.get("username") or "已配置"
+            rem = data.get("gpu_remaining_hours")
+            tot = data.get("gpu_total_hours")
+            if rem is not None and tot:
+                self.kaggle_auth_lbl.setText(f"🟢 {uname} ｜ 剩余 GPU {rem:.1f}h / {tot:.0f}h")
+            else:
+                self.kaggle_auth_lbl.setText(f"🟢 已绑定 Kaggle API ({uname})")
+            self.kaggle_auth_lbl.setStyleSheet("color: #22c55e; font-size: 12px;")
+        else:
+            self.kaggle_auth_lbl.setText("ℹ️ 网页端可直接启动；绑定 API Token 可一键同步唤醒")
+            self.kaggle_auth_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+
+    def bind_kaggle_json(self):
+        from PySide6.QtWidgets import QInputDialog
+
+        tok, ok = QInputDialog.getText(
+            self,
+            "绑定 Kaggle API Token",
+            "请粘贴新版 Kaggle API Token（以 KGAT_ 开头）；\n若要导入旧版 kaggle.json 文件，请直接留空点 OK：",
+        )
+        if not ok:
+            return
+
+        tok = tok.strip()
+        if tok:
+            uname = self._extract_kaggle_username()
+            if not uname:
+                uname_in, ok_u = QInputDialog.getText(
+                    self,
+                    "填写 Kaggle 用户名",
+                    "请输入您的 Kaggle 用户名（即主页链接 kaggle.com/<用户名> 中的那一段）：",
+                )
+                if ok_u and uname_in.strip():
+                    uname = uname_in.strip()
+
+            def _save_tok():
+                extra = ["--username", uname] if uname else []
+                cmd = build_bridge_cmd("kaggle", ["save_api_token", "--token", tok] + extra)
+                res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", **_SUBPROC_KWARGS)
+                return json.loads(res.stdout.strip().splitlines()[-1])
+
+            w = CallableWorker(_save_tok)
+            w.succeeded.connect(
+                lambda d: (
+                    self.log(f"✅ Kaggle API Token 已保存：{d.get('username') or '已绑定'} -> {d.get('token_path')}")
+                    if d.get("ok")
+                    else QMessageBox.warning(self, "保存失败", d.get("error", "未知错误")),
+                    self.refresh_kaggle_status(),
+                )
+            )
+            w.failed.connect(lambda e: QMessageBox.warning(self, "绑定失败", e))
+            self._launch_worker(w)
+            return
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择从 Kaggle Account 导出的 kaggle.json",
+            str(Path.home()),
+            "Kaggle Token (kaggle.json);;JSON (*.json)",
+        )
+        if not path:
+            return
+
+        def _save():
+            res = subprocess.run(
+                build_bridge_cmd("kaggle", ["save_token", "--json-file", path]),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                **_SUBPROC_KWARGS,
+            )
+            return json.loads(res.stdout.strip().splitlines()[-1])
+
+        w = CallableWorker(_save)
+        w.succeeded.connect(
+            lambda d: (
+                self.log(f"✅ Kaggle API 凭据已保存：{d.get('username')} -> {d.get('token_path')}")
+                if d.get("ok")
+                else QMessageBox.warning(self, "保存失败", d.get("error", "未知错误")),
+                self.refresh_kaggle_status(),
+            )
+        )
+        w.failed.connect(lambda e: QMessageBox.warning(self, "绑定失败", e))
+        self._launch_worker(w)
+
+    def _load_settings(self):
+        if SETTINGS_FILE.exists():
+            try:
+                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                saved_urls = data.get("node_urls")
+                if isinstance(saved_urls, dict):
+                    for k in ("colab", "kaggle", "custom"):
+                        v = (saved_urls.get(k) or "").strip()
+                        if v:
+                            self.node_urls[k] = v
+                legacy_u = (data.get("gradio_url") or "").strip()
+                if legacy_u and not self.node_urls["colab"]:
+                    self.node_urls["colab"] = legacy_u
+
+                k_nb = (data.get("kaggle_nb_url") or "").strip()
+                if k_nb:
+                    self.kaggle_nb_url = k_nb
+                    self.kaggle_nb_input.setText(k_nb)
+
+                active = (data.get("active_node") or "colab").strip()
+                if active not in ("colab", "kaggle", "custom"):
+                    active = "colab"
+                self.active_node = active
+
+                self.node_combo.blockSignals(True)
+                nidx = self.node_combo.findData(active)
+                if nidx >= 0:
+                    self.node_combo.setCurrentIndex(nidx)
+                    self.node_stack.setCurrentIndex(nidx)
+                self.node_combo.blockSignals(False)
+
+                cur_u = self.node_urls.get(active, "")
+                if cur_u:
+                    self.url_input.setText(cur_u)
+
+                idle_min = data.get("idle_minutes")
+                if idle_min is not None:
+                    idx = self.idle_combo.findData(int(idle_min))
+                    if idx >= 0:
+                        self.idle_combo.setCurrentIndex(idx)
+            except Exception:
+                pass
+
+    def _save_settings(self):
+        try:
+            self.node_urls[self.active_node] = self.url_input.text().strip()
+            k_nb = self.kaggle_nb_input.text().strip() or DEFAULT_KAGGLE_NB_URL
+            self.kaggle_nb_url = k_nb
+            SETTINGS_FILE.write_text(
+                json.dumps(
+                    {
+                        "active_node": self.active_node,
+                        "node_urls": self.node_urls,
+                        "kaggle_nb_url": k_nb,
+                        "gradio_url": self.node_urls.get(self.active_node, ""),
+                        "idle_minutes": int(self.idle_combo.currentData() or 0),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def touch_activity(self):
+        self.last_activity_ts = time.time()
+        self.idle_triggered = False
+
+    def _sync_remote_idle_timeout(self):
+        if self.client is None:
+            return
+        mins = int(self.idle_combo.currentData() or 0)
+        cli = self.client
+
+        def _sync():
+            return cli.predict(mins, api_name="/set_idle_timeout")
+
+        w = CallableWorker(_sync)
+        w.succeeded.connect(lambda msg: msg and self.log(str(msg)))
+        w.failed.connect(lambda _e: None)
+        self._launch_worker(w)
+
+    def _on_idle_setting_changed(self):
+        self.touch_activity()
+        self._save_settings()
+        mins = int(self.idle_combo.currentData() or 0)
+        if mins == 0:
+            self.log("ℹ️ 已关闭闲置自动释放。")
+        else:
+            self.log(f"⏱️ 已设置闲置 {mins} 分钟自动停止并释放云端实例。")
+        self._sync_remote_idle_timeout()
+
+    def _on_idle_tick(self):
+        mins = int(self.idle_combo.currentData() or 0)
+        if self.client is None:
+            self.idle_status_lbl.setText("⏳ 闲置倒计时：未连接实例")
+            return
+        if mins <= 0:
+            self.idle_status_lbl.setText("⏸️ 已关闭闲置自动释放")
+            return
+        # 若有任务正在运行，不扣减闲置时间
+        if any(w.isRunning() for w in self.active_workers):
+            self.last_activity_ts = time.time()
+            self.idle_status_lbl.setText(f"🟢 任务运行中 · 重置为 {mins:02d}:00")
+            return
+        rem = max(0, int(mins * 60 - (time.time() - self.last_activity_ts)))
+        mm, ss = divmod(rem, 60)
+        self.idle_status_lbl.setText(f"⏱️ 闲置倒计时：{mm:02d}:{ss:02d} 后自动释放")
+        if rem <= 0 and not self.idle_triggered:
+            self.idle_triggered = True
+            self.log(f"⏰ 已连续闲置 {mins} 分钟，正在自动停止并释放 Colab 实例...")
+            self.stop_all_colab(auto_triggered=True)
+
+    def refresh_history_list(self):
+        self.hist_list.clear()
+        files = []
+        for d in (LOCAL_IMG_DIR, LOCAL_VID_DIR, LOCAL_AUD_DIR, LOCAL_MUX_DIR):
+            files.extend([p for p in d.iterdir() if p.is_file()])
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files[:40]:
+            item = QListWidgetItem(f"[{p.parent.name}] {p.name}")
+            item.setData(Qt.UserRole, str(p))
+            self.hist_list.addItem(item)
+
+    def closeEvent(self, event):
+        for w in list(self.active_workers):
+            if w.isRunning():
+                w.quit()
+                w.wait(1500)
+        super().closeEvent(event)
+
+    def _on_hist_double_click(self, item: QListWidgetItem):
+        p = item.data(Qt.UserRole)
+        if p and os.path.exists(p):
+            open_path_in_os(Path(p))
+
+    def _launch_worker(self, worker: QThread):
+        self.active_workers.append(worker)
+        worker.finished.connect(lambda: self.active_workers.remove(worker) if worker in self.active_workers else None)
+        worker.start()
+
+    # ------------------------------------------------------------------
+    # Colab 认证与一键唤醒 T4
+    # ------------------------------------------------------------------
+    def refresh_auth_status(self):
+        w = SubprocessStreamWorker(["auth_status"])
+        w.finished_ok.connect(self._on_auth_status_ok)
+        w.failed.connect(lambda e: self.auth_status_lbl.setText(f"⚠️ 检测失败: {e}"))
+        self._launch_worker(w)
+
+    def _on_auth_status_ok(self, out: str):
+        try:
+            data = json.loads(out.strip().splitlines()[-1])
+            if data.get("logged_in"):
+                email = data.get("email") or "已授权 Google 账号"
+                bal = data.get("paid_balance", 0.0)
+                act = data.get("active_assignments", 0)
+                self.auth_status_lbl.setText(f"🟢 {email}\nCU 余额: {bal:.2f} ｜ 活跃实例: {act}")
+            else:
+                self.auth_status_lbl.setText("⚪ 尚未绑定 Google 账号，请点击「绑定 / 换号」")
+        except Exception:
+            self.auth_status_lbl.setText("⚠️ 无法解析账号状态")
+
+    def start_oauth_bind(self):
+        def _fetch_accounts():
+            res = subprocess.run(
+                build_bridge_cmd("colab", ["list_accounts"]),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                **_SUBPROC_KWARGS,
+            )
+            return json.loads(res.stdout.strip().splitlines()[-1])
+
+        w = CallableWorker(_fetch_accounts)
+        w.succeeded.connect(self._choose_or_bind_account)
+        w.failed.connect(lambda _e: self._begin_new_oauth_flow())
+        self._launch_worker(w)
+
+    def _choose_or_bind_account(self, data: dict):
+        accounts = data.get("accounts") or []
+        current = (data.get("current") or "").strip()
+        if accounts:
+            from PySide6.QtWidgets import QInputDialog
+
+            add_opt = "➕ 授权并绑定新的 Google 账号..."
+            logout_opt = "🚪 退出当前 Google 账号（清除本地凭据）"
+            choices = [
+                f"{acc}  (当前)" if acc.lower() == current.lower() else acc
+                for acc in accounts
+            ] + [add_opt, logout_opt]
+            picked, ok = QInputDialog.getItem(
+                self,
+                "Google 账号切换 / 绑定",
+                "选择已保存账号一键秒切，或授权新 Google 账号：",
+                choices,
+                0,
+                False,
+            )
+            if not ok or not picked:
+                return
+            if picked == logout_opt:
+                w = SubprocessStreamWorker(["logout"])
+                w.finished_ok.connect(lambda _: (self.log("🚪 已退出当前 Google 账号。"), self.refresh_auth_status()))
+                self._launch_worker(w)
+                return
+            if picked != add_opt:
+                target_email = picked.replace("  (当前)", "").strip()
+                self.log(f"🔄 正在切换到 Google 账号：{target_email} ...")
+                w = SubprocessStreamWorker(["switch_account", target_email])
+                w.finished_ok.connect(
+                    lambda _: (
+                        self.log(f"✅ 已切换至 Google 账号：{target_email}"),
+                        self.refresh_auth_status(),
+                    )
+                )
+                w.failed.connect(lambda e: QMessageBox.warning(self, "切换失败", e))
+                self._launch_worker(w)
+                return
+        self._begin_new_oauth_flow()
+
+    def _begin_new_oauth_flow(self):
+        def _get_url():
+            res = subprocess.run(
+                build_bridge_cmd("colab", ["auth_url"]),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                **_SUBPROC_KWARGS,
+            )
+            if res.returncode != 0:
+                raise RuntimeError((res.stderr or res.stdout or "auth_url 失败").strip())
+            return json.loads(res.stdout.strip().splitlines()[-1])["url"]
+
+        w = CallableWorker(_get_url)
+        w.succeeded.connect(self._prompt_oauth_code)
+        w.failed.connect(lambda e: QMessageBox.warning(self, "授权失败", e))
+        self._launch_worker(w)
+
+    def _prompt_oauth_code(self, url: str):
+        open_path_in_os(url)
+        from PySide6.QtWidgets import QInputDialog
+
+        code, ok = QInputDialog.getText(
+            self,
+            "Google 账号授权",
+            "已在浏览器打开 Google 账号选择与授权页（已强制弹出换号界面）：\n"
+            "请选择您要切换的 Google 账号 → 点击允许 → 复制页面上显示的授权码粘贴到下方：",
+        )
+        if not ok or not code.strip():
+            return
+        w = SubprocessStreamWorker(["auth_code", code.strip()])
+        w.finished_ok.connect(
+            lambda out: (
+                self.log(f"✅ Google 账号绑定/切换成功！({out.strip().splitlines()[-1]})"),
+                self.refresh_auth_status(),
+            )
+        )
+        w.failed.connect(lambda e: QMessageBox.warning(self, "绑定 / 换号失败", e))
+        self._launch_worker(w)
+
+    def start_wake_t4(self):
+        self.btn_wake_t4.setEnabled(False)
+        self.log("🚀 开始尝试免网页唤醒免费 T4 实例并部署 EasyColab-T4 Studio...")
+        w = SubprocessStreamWorker(["wake_t4", "--app-py", str(SERVER_PY)])
+        w.log_line.connect(self.log)
+        w.finished_ok.connect(self._on_wake_t4_ok)
+        w.failed.connect(self._on_wake_t4_fail)
+        self._launch_worker(w)
+
+    def _on_wake_t4_ok(self, url: str):
+        self.btn_wake_t4.setEnabled(True)
+        if url.startswith("http"):
+            self.url_input.setText(url)
+            self._save_settings()
+            self.log(f"✅ T4 唤醒成功！公网链接：{url}")
+            self.connect_gradio()
+        else:
+            self.log("⚠️ 未获取到 gradio.live 链接，请查看上方日志。")
+
+    def _on_wake_t4_fail(self, err: str):
+        self.btn_wake_t4.setEnabled(True)
+        self.log(f"❌ 免网页唤醒 T4 失败：{err}")
+        QMessageBox.information(
+            self,
+            "请使用网页端备选方案",
+            f"免网页直连返回：\n{err}\n\n"
+            "💡 免费版 Colab 若拦截无网页 API 分配，请点击左侧「📒 打开 Colab 网页端」，"
+            "上传「EasyColab_T4_Server.ipynb」并选 T4 GPU 全部运行，再把生成的 gradio.live 链接粘贴到左侧连接即可！",
+        )
+
+    def stop_all_colab(self, auto_triggered: bool = False):
+        if self.active_node == "kaggle":
+            if self.client is not None:
+                msg_prefix = "⏰ 已因闲置达到设定时间，正在自动关闭 Kaggle 远端服务以节省额度..." if auto_triggered else "🛑 正在下发 Kaggle 远端关机指令..."
+                self.log(msg_prefix)
+                cli = self.client
+
+                def _shutdown():
+                    return cli.predict(api_name="/shutdown_server")
+
+                def _done(res):
+                    self.client = None
+                    self.conn_state_lbl.setText(
+                        "⚪ 已自动下发 Kaggle 关机释放指令" if auto_triggered else "⚪ 已下发 Kaggle 关机释放指令"
+                    )
+                    self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+                    self.log(f"✅ {res}")
+
+                def _err(e):
+                    self.client = None
+                    self.conn_state_lbl.setText("⚪ 已断开 Kaggle 连接（请确认网页 Session 状态）")
+                    self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+                    self.log(f"⚠️ Kaggle 远端关机反馈: {e}")
+
+                w = CallableWorker(_shutdown)
+                w.succeeded.connect(_done)
+                w.failed.connect(_err)
+                self._launch_worker(w)
+                return
+
+            self.conn_state_lbl.setText("⚪ 已断开 Kaggle 连接（请在网页控制台停止计费）")
+            self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+            if auto_triggered:
+                self.log("⏰ 闲置超时且当前未连接远端隧道，如 Kaggle 网页仍在运行请手动点 Stop Session。")
+            else:
+                ans = QMessageBox.question(
+                    self,
+                    "停止 Kaggle 会话提示",
+                    "当前未连接 Kaggle 云端隧道，无法远程下发关机指令。\n\n"
+                    "若 Kaggle 网页会话仍在运行，请在控制台点击「Stop Session」以免消耗每周 30 小时额度。\n是否现在打开您的 Kaggle 控制台？",
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if ans == QMessageBox.Yes:
+                    self.open_kaggle_web()
+            return
+
+        if self.active_node == "custom":
+            self.client = None
+            self.conn_state_lbl.setText("⚪ 已断开自定义节点连接")
+            self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+            self.log("⚪ 已断开自定义节点客户端连接。")
+            return
+
+        self.log("🛑 正在释放所有 Colab 实例...")
+        w = SubprocessStreamWorker(["stop_all"])
+
+        def _on_stopped(out: str):
+            self.client = None
+            if auto_triggered:
+                self.conn_state_lbl.setText("⚪ 已因闲置自动释放实例")
+                self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+            else:
+                self.conn_state_lbl.setText("⚪ 已手动停止并释放实例")
+                self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+            self.log(f"✅ 已释放 Colab 实例: {out}")
+            self.refresh_auth_status()
+
+        w.finished_ok.connect(_on_stopped)
+        w.failed.connect(lambda e: self.log(f"❌ 释放失败: {e}"))
+        self._launch_worker(w)
+
+    # ------------------------------------------------------------------
+    # Gradio 客户端连接与任务调用
+    # ------------------------------------------------------------------
+    def connect_gradio(self):
+        url = self.url_input.text().strip()
+        if not url.startswith("http"):
+            QMessageBox.warning(self, "地址无效", "请先输入有效的 https://xxxx.gradio.live 地址！")
+            return
+        self._save_settings()
+        self.btn_connect.setEnabled(False)
+        self.conn_state_lbl.setText("⏳ 正在连接云端 T4 服务端...")
+
+        def _do_connect():
+            from gradio_client import Client
+
+            c = Client(url, verbose=False)
+            status = c.predict(api_name="/get_status")
+            return c, status
+
+        w = CallableWorker(_do_connect)
+        w.succeeded.connect(self._on_connect_ok)
+        w.failed.connect(self._on_connect_fail)
+        self._launch_worker(w)
+
+    def _on_connect_ok(self, res):
+        self.btn_connect.setEnabled(True)
+        self.client, status = res
+        self.gradio_url = self.url_input.text().strip()
+        self.node_urls[self.active_node] = self.gradio_url
+        self._save_settings()
+        self.touch_activity()
+        self.conn_state_lbl.setText(f"🟢 已连接 {self._node_display_name()}")
+        self.conn_state_lbl.setStyleSheet("color: #22c55e;")
+        self.log(f"✅ 成功连接到 [{self._node_display_name()}] {self.gradio_url}\n{status}")
+        self._sync_remote_idle_timeout()
+
+    def _on_connect_fail(self, err: str):
+        self.btn_connect.setEnabled(True)
+        self.client = None
+        self.conn_state_lbl.setText("🔴 连接失败，请确认 Colab 第 5 步正在运行")
+        self.conn_state_lbl.setStyleSheet("color: #ef4444;")
+        self.log(f"❌ 连接失败：{err}")
+
+    def open_webui_browser(self):
+        u = self.url_input.text().strip()
+        if u.startswith("http"):
+            open_path_in_os(u)
+
+    def _require_client(self) -> bool:
+        if self.client is None:
+            QMessageBox.warning(self, "未连接", "请先在左侧「一键唤醒免费 T4」或粘贴 gradio.live 链接并点击「连接服务」！")
+            return False
+        self.touch_activity()
+        return True
+
+    def unload_remote_vram(self):
+        if not self._require_client():
+            return
+        self.log("🧹 正在通知云端释放 T4 显存...")
+        w = CallableWorker(lambda: self.client.predict(api_name="/unload_vram"))
+        w.succeeded.connect(lambda r: self.log(f"🧹 {r[0]}"))
+        w.failed.connect(lambda e: self.log(f"❌ 释放失败：{e}"))
+        self._launch_worker(w)
+
+    # --- 生图 ---
+    def run_generate_image(self):
+        if not self._require_client():
+            return
+        prompt = self.img_prompt.toPlainText().strip()
+        if not prompt:
+            QMessageBox.warning(self, "提示", "请先输入画面提示词！")
+            return
+        self.btn_gen_img.setEnabled(False)
+        self.log(f"🎨 开始生图：{self.img_model.currentText()} ...")
+
+        args = (
+            self.img_model.currentText(),
+            prompt,
+            self.img_neg.text().strip(),
+            self.img_ratio.currentText(),
+            int(self.img_steps.value()),
+            float(self.img_cfg.value()),
+            42,
+            bool(self.img_rand.isChecked()),
+        )
+
+        def _task():
+            out_img, log_txt, seed, _ = self.client.predict(*args, api_name="/generate_image")
+            saved = copy_gradio_file(out_img, LOCAL_IMG_DIR, "img", ".png")
+            return saved, log_txt
+
+        w = CallableWorker(_task)
+        w.succeeded.connect(self._on_img_done)
+        w.failed.connect(self._on_img_failed)
+        self._launch_worker(w)
+
+    def _on_img_failed(self, e):
+        self.btn_gen_img.setEnabled(True)
+        self.log(f"❌ 生图失败：{e}")
+        # 立刻把云端完整日志（含 traceback）拉回来，避免原因再次被吞掉
+        try:
+            if self.client is not None:
+                txt = self.client.predict(200, api_name="/get_recent_log")
+                self.log(f"📥 云端日志：\n{txt}")
+        except Exception as ex:
+            self.log(f"(云端日志拉取失败: {ex})")
+
+    def _on_img_done(self, res):
+        self.btn_gen_img.setEnabled(True)
+        saved, log_txt = res
+        self.log(log_txt)
+        if saved and saved.exists():
+            self.last_img_path = saved
+            pix = QPixmap(str(saved)).scaled(
+                self.img_preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )
+            self.img_preview.setPixmap(pix)
+            self.refresh_history_list()
+            try:
+                if saved.parent != LOCAL_IMG_DIR:
+                    self.log(f"ℹ️ 成片已存到备用目录（目标目录不可写）：{saved}")
+                else:
+                    self.log(f"💾 已保存到本机：{saved}")
+            except Exception:
+                pass
+
+    def send_image_to_i2v(self):
+        if not self.last_img_path or not self.last_img_path.exists():
+            QMessageBox.information(self, "提示", "请先生成一张图片！")
+            return
+        self.vid_model.setCurrentIndex(2)
+        self.vid_init_path.setText(str(self.last_img_path))
+        self.tabs.setCurrentIndex(1)
+        self.log(f"➡️ 已将图片 {self.last_img_path.name} 填入图生视频首帧")
+
+    # --- 视频 ---
+    def run_generate_video(self):
+        if not self._require_client():
+            return
+        prompt = self.vid_prompt.toPlainText().strip()
+        if not prompt:
+            QMessageBox.warning(self, "提示", "请先输入视频提示词！")
+            return
+        from gradio_client import handle_file
+
+        init_path = self.vid_init_path.text().strip()
+        init_arg = handle_file(init_path) if (self.vid_model.currentIndex() == 2 and init_path and os.path.isfile(init_path)) else None
+        if self.vid_model.currentIndex() == 2 and init_arg is None:
+            QMessageBox.warning(self, "提示", "图生视频 (I2V) 模式请先选择首帧图片！")
+            return
+
+        self.btn_gen_vid.setEnabled(False)
+        self.log(f"🎬 开始生成视频：{self.vid_model.currentText()}（T4 上约需 1~4 分钟）...")
+
+        args = (
+            self.vid_model.currentText(),
+            prompt,
+            self.vid_neg.text().strip(),
+            init_arg,
+            self.vid_res.currentText(),
+            int(self.vid_frames.value()),
+            int(self.vid_steps.value()),
+            float(self.vid_cfg.value()),
+            int(self.vid_fps.value()),
+            42,
+            True,
+        )
+
+        def _task():
+            out_vid, log_txt, seed, _ = self.client.predict(*args, api_name="/generate_video")
+            saved = copy_gradio_file(out_vid, LOCAL_VID_DIR, "vid", ".mp4")
+            return saved, log_txt
+
+        w = CallableWorker(_task)
+        w.succeeded.connect(self._on_vid_done)
+        w.failed.connect(lambda e: (self.btn_gen_vid.setEnabled(True), self.log(f"❌ 视频生成失败：{e}")))
+        self._launch_worker(w)
+
+    def _on_vid_done(self, res):
+        self.btn_gen_vid.setEnabled(True)
+        saved, log_txt = res
+        self.log(log_txt)
+        if saved and saved.exists():
+            self.last_vid_path = saved
+            self.vid_out_lbl.setText(f"✅ 已保存至本机：{saved}")
+            self.btn_play_vid.setEnabled(True)
+            self.btn_send_vid_mux.setEnabled(True)
+            self.refresh_history_list()
+
+    def send_video_to_mux(self):
+        if self.last_vid_path and self.last_vid_path.exists():
+            self.mux_vid_path.setText(str(self.last_vid_path))
+            self.tabs.setCurrentIndex(3)
+
+    # --- 语音 ---
+    def run_edge_tts(self):
+        if not self._require_client():
+            return
+        txt = self.edge_text.toPlainText().strip()
+        if not txt:
+            return
+        self.btn_edge.setEnabled(False)
+        self.log("⚡ 正在生成 Edge-TTS 主播配音...")
+
+        def _task():
+            out_aud, log_txt, _ = self.client.predict(
+                txt, self.edge_voice.currentText(), int(self.edge_rate.value()), 0, api_name="/generate_edge_tts"
+            )
+            saved = copy_gradio_file(out_aud, LOCAL_AUD_DIR, "edge", ".mp3")
+            return saved, log_txt
+
+        w = CallableWorker(_task)
+        w.succeeded.connect(lambda r: (self.btn_edge.setEnabled(True), self._on_aud_done(r)))
+        w.failed.connect(lambda e: (self.btn_edge.setEnabled(True), self.log(f"❌ 配音失败：{e}")))
+        self._launch_worker(w)
+
+    def run_f5_tts(self):
+        if not self._require_client():
+            return
+        ref_p = self.f5_ref_path.text().strip()
+        gen_t = self.f5_gen_text.toPlainText().strip()
+        if not ref_p or not os.path.isfile(ref_p) or not gen_t:
+            QMessageBox.warning(self, "提示", "请先选择参考音频并输入合成台词！")
+            return
+        from gradio_client import handle_file
+
+        self.btn_f5.setEnabled(False)
+        self.log("🎙️ 正在使用 F5-TTS 克隆声音并合成...")
+
+        def _task():
+            out_aud, log_txt, _, _ = self.client.predict(
+                handle_file(ref_p),
+                self.f5_ref_text.text().strip(),
+                gen_t,
+                1.0,
+                False,
+                42,
+                True,
+                api_name="/generate_f5_tts",
+            )
+            saved = copy_gradio_file(out_aud, LOCAL_AUD_DIR, "f5", ".wav")
+            return saved, log_txt
+
+        w = CallableWorker(_task)
+        w.succeeded.connect(lambda r: (self.btn_f5.setEnabled(True), self._on_aud_done(r)))
+        w.failed.connect(lambda e: (self.btn_f5.setEnabled(True), self.log(f"❌ 声音克隆失败：{e}")))
+        self._launch_worker(w)
+
+    def run_gpt_sovits(self):
+        if not self._require_client():
+            return
+        ref_p = self.gsv_ref_path.text().strip()
+        gen_t = self.gsv_gen_text.toPlainText().strip()
+        if not ref_p or not os.path.isfile(ref_p) or not gen_t:
+            QMessageBox.warning(self, "提示", "请先选择参考音频并输入合成台词！")
+            return
+        from gradio_client import handle_file
+
+        self.btn_gsv.setEnabled(False)
+        self.log("🎭 正在使用 GPT-SoVITS 克隆合成（首次需拉取仓库与权重，约 1~2 分钟）...")
+
+        def _task():
+            out_aud, log_txt, _ = self.client.predict(
+                handle_file(ref_p),
+                self.gsv_prompt_text.text().strip(),
+                self.gsv_prompt_lang.currentText(),
+                gen_t,
+                self.gsv_text_lang.currentText(),
+                1.0,
+                api_name="/generate_gpt_sovits",
+            )
+            saved = copy_gradio_file(out_aud, LOCAL_AUD_DIR, "gsv", ".wav")
+            return saved, log_txt
+
+        w = CallableWorker(_task)
+        w.succeeded.connect(lambda r: (self.btn_gsv.setEnabled(True), self._on_aud_done(r)))
+        w.failed.connect(lambda e: (self.btn_gsv.setEnabled(True), self.log(f"❌ GPT-SoVITS 克隆失败：{e}")))
+        self._launch_worker(w)
+
+    def run_indextts2(self):
+        if not self._require_client():
+            return
+        ref_p = self.idx_ref_path.text().strip()
+        gen_t = self.idx_gen_text.toPlainText().strip()
+        if not ref_p or not os.path.isfile(ref_p) or not gen_t:
+            QMessageBox.warning(self, "提示", "请先选择参考音频并输入合成台词！")
+            return
+        from gradio_client import handle_file
+
+        self.btn_indextts.setEnabled(False)
+        self.log("🎯 正在使用 IndexTTS-2 按需加载并合成高自然度语音...")
+
+        def _task():
+            out_aud, log_txt, _ = self.client.predict(
+                handle_file(ref_p),
+                gen_t,
+                self.idx_emo_text.text().strip(),
+                api_name="/generate_indextts2",
+            )
+            saved = copy_gradio_file(out_aud, LOCAL_AUD_DIR, "indextts2", ".wav")
+            return saved, log_txt
+
+        w = CallableWorker(_task)
+        w.succeeded.connect(lambda r: (self.btn_indextts.setEnabled(True), self._on_aud_done(r)))
+        w.failed.connect(lambda e: (self.btn_indextts.setEnabled(True), self.log(f"❌ IndexTTS-2 合成失败：{e}")))
+        self._launch_worker(w)
+
+    def run_cosyvoice2(self):
+        if not self._require_client():
+            return
+        ref_p = self.cv_ref_path.text().strip()
+        gen_t = self.cv_gen_text.toPlainText().strip()
+        if not ref_p or not os.path.isfile(ref_p) or not gen_t:
+            QMessageBox.warning(self, "提示", "请先选择参考音频并输入合成台词！")
+            return
+        from gradio_client import handle_file
+
+        self.btn_cosyvoice.setEnabled(False)
+        self.log("🗣️ 正在使用 CosyVoice 2 按需加载并合成语音...")
+
+        def _task():
+            out_aud, log_txt, _ = self.client.predict(
+                handle_file(ref_p),
+                self.cv_prompt_text.text().strip(),
+                gen_t,
+                self.cv_instruct_text.text().strip(),
+                float(self.cv_speed.value()),
+                api_name="/generate_cosyvoice2",
+            )
+            saved = copy_gradio_file(out_aud, LOCAL_AUD_DIR, "cosyvoice2", ".wav")
+            return saved, log_txt
+
+        w = CallableWorker(_task)
+        w.succeeded.connect(lambda r: (self.btn_cosyvoice.setEnabled(True), self._on_aud_done(r)))
+        w.failed.connect(lambda e: (self.btn_cosyvoice.setEnabled(True), self.log(f"❌ CosyVoice 2 合成失败：{e}")))
+        self._launch_worker(w)
+
+    def _on_aud_done(self, res):
+        saved, log_txt = res
+        self.log(log_txt)
+        if saved and saved.exists():
+            self.last_aud_path = saved
+            self.aud_out_lbl.setText(f"✅ 已保存至本机：{saved}")
+            self.btn_play_aud.setEnabled(True)
+            self.btn_send_aud_mux.setEnabled(True)
+            self.refresh_history_list()
+
+    def send_audio_to_mux(self):
+        if self.last_aud_path and self.last_aud_path.exists():
+            self.mux_voice_path.setText(str(self.last_aud_path))
+            self.tabs.setCurrentIndex(3)
+
+    # --- 音视频合成 ---
+    def run_mux_av(self):
+        if not self._require_client():
+            return
+        vp = self.mux_vid_path.text().strip()
+        ap = self.mux_voice_path.text().strip()
+        bp = self.mux_bgm_path.text().strip()
+        if not vp or not os.path.isfile(vp):
+            QMessageBox.warning(self, "提示", "请选择有效的视频文件！")
+            return
+        if (not ap or not os.path.isfile(ap)) and (not bp or not os.path.isfile(bp)):
+            QMessageBox.warning(self, "提示", "请至少选择一条人声配音或背景音乐！")
+            return
+        from gradio_client import handle_file
+
+        self.btn_mux.setEnabled(False)
+        self.log("🎞️ 正在云端合成有声视频 MP4...")
+
+        def _task():
+            out_mux, log_txt = self.client.predict(
+                handle_file(vp),
+                handle_file(ap) if (ap and os.path.isfile(ap)) else None,
+                handle_file(bp) if (bp and os.path.isfile(bp)) else None,
+                float(self.mux_vvol.value()),
+                float(self.mux_bvol.value()),
+                bool(self.mux_loop.isChecked()),
+                api_name="/mux_video_audio",
+            )
+            saved = copy_gradio_file(out_mux, LOCAL_MUX_DIR, "final_av", ".mp4")
+            return saved, log_txt
+
+        w = CallableWorker(_task)
+        w.succeeded.connect(self._on_mux_done)
+        w.failed.connect(lambda e: (self.btn_mux.setEnabled(True), self.log(f"❌ 合成失败：{e}")))
+        self._launch_worker(w)
+
+    def _on_mux_done(self, res):
+        self.btn_mux.setEnabled(True)
+        saved, log_txt = res
+        self.log(log_txt)
+        if saved and saved.exists():
+            self.last_mux_path = saved
+            self.mux_out_lbl.setText(f"✅ 有声成品已保存：{saved}")
+            self.btn_play_mux.setEnabled(True)
+            self.refresh_history_list()
+
+
+def main():
+    app = QApplication(sys.argv)
+    win = EasyColabT4Desktop()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+EasyKaggle-T4 Studio
+Copyright (c) 2026 Contributors
+
+This project is licensed under the Apache License, Version 2.0.
+
+Acknowledgements & Attribution:
+- Desktop UI design and cloud-to-local workflow architecture are inspired by
+  and adapted from EasyColab (https://github.com/jayson-panganiban/easycolab),
+  licensed under the Apache License 2.0.
+- Google Colab bridge leverages google-colab-cli.
+- Kaggle integration leverages the official Kaggle Python SDK (Apache-2.0).
+- Local GUI uses PySide6 (Qt for Python), dynamically linked under LGPL-3.0.
+- No third-party AI model weights are bundled or redistributed in this repository;
+  all models are downloaded at runtime by the user directly from their upstream
+  Hugging Face / GitHub repositories under each model's respective license.

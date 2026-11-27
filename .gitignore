@@ -1,0 +1,51 @@
+# Python / virtualenv / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# Build & packaging outputs
+build/
+dist/
+*.spec
+*.egg-info/
+
+# Local runtime state, credentials & tokens (NEVER commit!)
+.colab_state/
+.kaggle/
+.testhome/
+.env
+.env.*
+*.token
+*.key
+*.pem
+kaggle.json
+access_token
+username.txt
+token.json
+pkce_verifier.txt
+sessions.json
+settings.json
+
+# Local logs, generated media & temp probes
+logs/
+outputs/
+gradio/
+_probe.txt
+*.log
+*.tmp
+docs/kaggle_x_materials.md
+
+# Temporary 40-char hash scratch/cache folders
+[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/
+
+# OS / IDE junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
