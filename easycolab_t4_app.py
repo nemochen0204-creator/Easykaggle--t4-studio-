@@ -35,16 +35,29 @@ from PIL import Image
 # ==============================================================================
 USE_DRIVE = os.path.isdir("/content/drive/MyDrive")
 IS_KAGGLE = os.path.isdir("/kaggle/working")
+IS_MODELSCOPE = (
+    os.path.isdir("/mnt/workspace")
+    or bool(os.environ.get("MODELSCOPE_ENVIRONMENT"))
+    or bool(os.environ.get("DSW_INSTANCE_ID"))
+)
+IS_ROCM = bool(getattr(torch.version, "hip", None))
 # Google Drive FUSE 不支持 hf_transfer 多线程随机写入，容易写出损坏的 safetensors (header too large)
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0" if USE_DRIVE else os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "1")
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+if IS_MODELSCOPE:
+    os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+if not IS_ROCM:
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
 
 DRIVE_BASE = "/content/drive/MyDrive/EasyColab_T4"
 BASE_DIR = (
     DRIVE_BASE
     if USE_DRIVE
-    else ("/kaggle/working/EasyColab_T4" if IS_KAGGLE else os.path.abspath("./EasyColab_T4_Data"))
+    else (
+        "/kaggle/working/EasyColab_T4"
+        if IS_KAGGLE
+        else ("/mnt/workspace/EasyColab_T4" if IS_MODELSCOPE else os.path.abspath("./EasyColab_T4_Data"))
+    )
 )
 GPT_SOVITS_DIR = os.path.join(BASE_DIR, "GPT-SoVITS")
 INDEXTTS_DIR = os.path.join(BASE_DIR, "index-tts")
@@ -60,11 +73,15 @@ for _d in (OUTPUT_DIR, IMG_DIR, VID_DIR, AUD_DIR, MUX_DIR):
 
 # 远端持久化日志：Colab 的 stdout 会被隧道吞掉，桌面端拿不到 traceback。
 # 这里把关键事件写入磁盘，并通过 /get_recent_log 接口让桌面端随时拉取。
-# 固定写到 /content 或 /kaggle/working 根目录：cwd 在不同启动方式下可能不同，BASE_DIR 会漂移。
+# 固定写到 /content、/kaggle/working 或 /mnt/workspace 根目录，避免 cwd 漂移。
 LOG_FILE = (
     "/content/app.log"
     if os.path.isdir("/content")
-    else ("/kaggle/working/app.log" if IS_KAGGLE else os.path.join(BASE_DIR, "app.log"))
+    else (
+        "/kaggle/working/app.log"
+        if IS_KAGGLE
+        else ("/mnt/workspace/app.log" if IS_MODELSCOPE else os.path.join(BASE_DIR, "app.log"))
+    )
 )
 try:
     os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
@@ -95,7 +112,28 @@ def _timestamp_name(prefix: str, ext: str) -> str:
     return f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{ext.lstrip('.')}"
 
 
+def _gpu_total_vram_gb() -> float:
+    if not torch.cuda.is_available():
+        return 0.0
+    try:
+        return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+    except Exception:
+        return 0.0
+
+
+def _is_high_vram() -> bool:
+    """大显存环境（如魔搭 AMD 192G / A100 80G / H100）：可直接满血 BF16 常驻，无需 4-bit 或 CPU offload。"""
+    return _gpu_total_vram_gb() >= 48.0
+
+
+def _use_full_bf16() -> bool:
+    """AMD ROCm（避免 bitsandbytes/sdnq 兼容坑）或 >=48GB 大显存优先走原生满血 BF16。"""
+    return IS_ROCM or _is_high_vram()
+
+
 def _is_turing_or_older() -> bool:
+    if IS_ROCM:
+        return False  # AMD MI300X / CDNA3 原生支持 hardware bfloat16
     if not torch.cuda.is_available():
         return True
     major, _ = torch.cuda.get_device_capability(0)
@@ -112,6 +150,8 @@ def get_system_status_md() -> str:
 
     if torch.cuda.is_available():
         gpu_count = torch.cuda.device_count()
+        backend_tag = f"ROCm {torch.version.hip}" if IS_ROCM else f"CUDA {torch.version.cuda or ''}".strip()
+        mode_tag = " · 满血 BF16" if _use_full_bf16() else ""
         if gpu_count > 1:
             parts = []
             for i in range(gpu_count):
@@ -119,15 +159,15 @@ def get_system_status_md() -> str:
                 valloc = torch.cuda.memory_allocated(i) / (1024 ** 3)
                 vtot = torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
                 parts.append(f"`GPU{i} {gname}: {valloc:.2f}/{vtot:.1f}GB`")
-            gpu_line = f"**GPU (×{gpu_count})**: " + " ｜ ".join(parts)
+            gpu_line = f"**GPU (×{gpu_count} · {backend_tag}{mode_tag})**: " + " ｜ ".join(parts)
         else:
             gpu_name = torch.cuda.get_device_name(0)
             vram_alloc = torch.cuda.memory_allocated(0) / (1024 ** 3)
             vram_res = torch.cuda.memory_reserved(0) / (1024 ** 3)
             vram_total = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-            gpu_line = f"**GPU**: `{gpu_name}` ｜ 显存占用: `{vram_alloc:.2f} / {vram_total:.1f} GB` (预留 `{vram_res:.2f} GB`)"
+            gpu_line = f"**GPU ({backend_tag}{mode_tag})**: `{gpu_name}` ｜ 显存占用: `{vram_alloc:.2f} / {vram_total:.1f} GB` (预留 `{vram_res:.2f} GB`)"
     else:
-        gpu_line = "**GPU**: `未检测到 CUDA（请在 Colab 顶部「代码执行程序 → 更改运行时类型」选择 T4 GPU）`"
+        gpu_line = "**GPU**: `未检测到 GPU（请在云端切换至 GPU / AMD ROCm 实例）`"
 
     loaded = MODEL_MANAGER.current_key or "未加载（空闲）"
     idle_tag = f"{_IDLE_TIMEOUT_MIN} 分钟" if _IDLE_TIMEOUT_MIN > 0 else "已关闭"
@@ -137,7 +177,11 @@ def get_system_status_md() -> str:
         else (
             "Kaggle 工作目录 (/kaggle/working · 桌面端自动回传本地)"
             if IS_KAGGLE
-            else "本地临时目录（重开 Colab 会清空）"
+            else (
+                "魔搭持久工作区 (/mnt/workspace · 桌面端自动回传本地)"
+                if IS_MODELSCOPE
+                else "本地临时目录（重开实例会清空）"
+            )
         )
     )
     return (
@@ -201,7 +245,9 @@ class T4ModelManager:
             return "当前未加载模型，已执行显存垃圾回收。"
 
     def get_or_load(self, key: str, loader_fn, slot: str = "visual"):
-        effective_slot = slot if (torch.cuda.is_available() and torch.cuda.device_count() >= 2) else "default"
+        # 双卡 T4x2 或 >=48GB 大显存（如魔搭 AMD 192G）：视觉与语音分槽常驻，互不踢显存
+        can_isolate = torch.cuda.is_available() and (torch.cuda.device_count() >= 2 or _is_high_vram())
+        effective_slot = slot if can_isolate else "default"
         with self.lock:
             cur_key, cur_pipe = self.slots.get(effective_slot, (None, None))
             if cur_key == key and cur_pipe is not None:
@@ -430,8 +476,19 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
     repo = cfg["repo"]
 
     if key == "img_z_image_turbo":
-        from sdnq import SDNQConfig  # noqa: F401 - register SDNQ into diffusers/transformers
         from diffusers import ZImagePipeline
+
+        if _use_full_bf16():
+            # AMD ROCm 或 >=48GB 大显存：直接加载官方满血 BF16 原版，跳过 SDNQ 量化与 CPU offload
+            full_repo = "Tongyi-MAI/Z-Image-Turbo"
+            _log_line(f"🚀 大显存/ROCm 模式：加载满血原版 {full_repo} (BF16)")
+            pipe = ZImagePipeline.from_pretrained(
+                full_repo, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True, force_download=force_download
+            )
+            pipe.to("cuda")
+            return pipe
+
+        from sdnq import SDNQConfig  # noqa: F401 - register SDNQ into diffusers/transformers
 
         # Z-Image-Turbo 在 float16 下极易溢出导致全黑图，必须使用 bfloat16（PyTorch 在 T4 上支持软件 bf16）
         pipe = ZImagePipeline.from_pretrained(
@@ -445,7 +502,30 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
         return pipe
 
     if key in ("img_flux_schnell", "img_flux_dev"):
-        from diffusers import FluxPipeline, FluxTransformer2DModel, BitsAndBytesConfig as DiffusersBnBConfig
+        from diffusers import FluxPipeline
+
+        if _use_full_bf16():
+            # AMD ROCm / 192G 显存：跳过 bitsandbytes（ROCm 易不兼容），直载满血原版 BF16 常驻显存
+            _log_line(f"🚀 大显存/ROCm 模式：加载满血原版 {repo} (BF16)")
+            try:
+                pipe = FluxPipeline.from_pretrained(
+                    repo,
+                    torch_dtype=torch.bfloat16,
+                    low_cpu_mem_usage=True,
+                    force_download=force_download,
+                )
+            except Exception as e:
+                err_l = str(e).lower()
+                if key == "img_flux_dev" and any(x in err_l for x in ("401", "403", "gated", "restricted", "token")):
+                    raise RuntimeError(
+                        "❌ FLUX.1-dev 为 HuggingFace 授权门控模型，请先在云端设置已授权的 HF_TOKEN，"
+                        "或直接切换使用免鉴权的「FLUX.1-schnell」！"
+                    ) from e
+                raise
+            pipe.to("cuda")
+            return pipe
+
+        from diffusers import FluxTransformer2DModel, BitsAndBytesConfig as DiffusersBnBConfig
         from transformers import T5EncoderModel, BitsAndBytesConfig as TransformersBnBConfig
 
         compute_dtype = torch.float16 if _is_turing_or_older() else torch.bfloat16
@@ -507,9 +587,12 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
             low_cpu_mem_usage=True,
             force_download=force_download,
         )
-        if hasattr(pipe, "enable_vae_tiling"):
-            pipe.enable_vae_tiling()
-        pipe.enable_model_cpu_offload()
+        if _is_high_vram():
+            pipe.to("cuda")
+        else:
+            if hasattr(pipe, "enable_vae_tiling"):
+                pipe.enable_vae_tiling()
+            pipe.enable_model_cpu_offload()
         return pipe
 
     from diffusers import StableDiffusionXLPipeline, DPMSolverMultistepScheduler
@@ -555,8 +638,8 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
             pipe.to("cuda")
         if hasattr(pipe, "enable_vae_tiling"):
             pipe.enable_vae_tiling()
-        if hasattr(pipe, "enable_attention_slicing"):
-            # T4 是 sm_75，跑不了 xformers/SDPA 高效路径，必须切分注意力省显存
+        if (not _is_high_vram()) and (not IS_ROCM) and hasattr(pipe, "enable_attention_slicing"):
+            # T4 是 sm_75，跑不了 xformers/SDPA 高效路径，必须切分注意力省显存；大显存/ROCm 保留原生 SDPA 跑满速
             try:
                 pipe.enable_attention_slicing("auto")
             except Exception:
@@ -777,11 +860,35 @@ def _load_video_pipeline(model_label: str):
 
 
 def _load_video_pipeline_inner(model_label: str, force_download: bool = False):
-    from transformers import BitsAndBytesConfig
-
     cfg = VIDEO_MODELS[model_label]
     key = cfg["key"]
     repo = cfg["repo"]
+
+    if _use_full_bf16():
+        _log_line(f"🚀 大显存/ROCm 模式：视频模型 {repo} 直接加载满血 BF16 常驻显存")
+        if key == "vid_wan21_1_3b":
+            from diffusers import AutoencoderKLWan, WanPipeline
+
+            vae = AutoencoderKLWan.from_pretrained(
+                repo, subfolder="vae", torch_dtype=torch.float32, low_cpu_mem_usage=True, force_download=force_download
+            )
+            pipe = WanPipeline.from_pretrained(
+                repo, vae=vae, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True, force_download=force_download
+            )
+            pipe.to("cuda")
+            return pipe
+
+        from diffusers import LTXPipeline, LTXImageToVideoPipeline
+
+        pipe_cls = LTXImageToVideoPipeline if key == "vid_ltx_i2v" else LTXPipeline
+        pipe = pipe_cls.from_pretrained(
+            repo, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True, force_download=force_download
+        )
+        pipe.to("cuda")
+        return pipe
+
+    from transformers import BitsAndBytesConfig
+
     bnb_4bit = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
@@ -2036,11 +2143,13 @@ def main():
     ui = build_ui()
     ui.queue(default_concurrency_limit=1)
 
+    share_enabled = os.environ.get("EASYCOLAB_NO_SHARE", "0") != "1"
+    server_port = int(os.environ.get("EASYCOLAB_PORT", "7860") or "7860")
     launch_sig = inspect.signature(ui.launch)
     launch_kwargs: Dict[str, Any] = {
         "server_name": "0.0.0.0",
-        "server_port": 7860,
-        "share": True,
+        "server_port": server_port,
+        "share": share_enabled,
         "inline": False,
         "allowed_paths": [OUTPUT_DIR, BASE_DIR, tempfile.gettempdir()],
     }
@@ -2048,7 +2157,10 @@ def main():
         launch_kwargs["css"] = CUSTOM_CSS
 
     print("\n" + "=" * 72)
-    print("🚀 EasyColab-T4 Studio 正在启动公网访问链接（*.gradio.live）...")
+    if share_enabled:
+        print("🚀 EasyKaggle-T4 Studio 正在启动公网访问链接（*.gradio.live）...")
+    else:
+        print(f"🚀 EasyKaggle-T4 Studio 本地服务已监听 0.0.0.0:{server_port}（由外部隧道暴露公网）...")
     print("=" * 72 + "\n")
     ui.launch(**launch_kwargs)
 

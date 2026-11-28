@@ -22,6 +22,7 @@ DATA_FILES = [
     "easycolab_t4_app.py",
     "EasyColab_T4_Server.ipynb",
     "EasyColab_Kaggle_T4x2.ipynb",
+    "EasyColab_ModelScope_AMD192G.ipynb",
     "LICENSE",
     "NOTICE",
 ]

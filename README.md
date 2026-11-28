@@ -2,12 +2,12 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-0078D6.svg)](../../releases)
-[![GPU](https://img.shields.io/badge/Free_GPU-Kaggle_T4x2_(30GB)_%7C_Colab_T4_(15GB)-76B900.svg)](#kaggle-免费双卡-t42-vs-google-colab-免费-t4)
+[![GPU](https://img.shields.io/badge/Free_GPU-ModelScope_AMD_192G_%7C_Kaggle_T4x2_(30GB)_%7C_Colab_T4_(15GB)-76B900.svg)](#免费云端算力三平台对比)
 [![Release](https://img.shields.io/badge/Download-Windows_.exe_v1.0.0-brightgreen.svg)](../../releases/latest)
 
-**Google Colab 免费 T4（15GB） & Kaggle 免费双卡 T4×2（30GB 显存 · 31GB 内存 · 每周 30 小时免费 GPU）本地化多模态 AI 桌面工作台（Windows PySide6）**
+**魔搭 ModelScope AMD 192G（100h/免费） · Kaggle 双卡 T4×2（30GB/30h周） · Google Colab 免费 T4（15GB） 本地化多模态 AI 桌面工作台（Windows PySide6）**
 
-> **English Summary**: EasyKaggle-T4 Studio is a Windows desktop workbench (`PySide6`) that turns free cloud GPUs—**Kaggle dual Tesla T4×2 (30GB VRAM, 31GB RAM, 30 hrs/week)** and **Google Colab free T4 (15GB VRAM)**—into a unified local-feeling studio for **AI image generation (7 models), AI video (T2V/I2V), voice cloning/TTS (5 engines), and FFmpeg A/V muxing**, with dual-GPU slot isolation, automatic local media download, and a cloud-side idle auto-shutdown watchdog to protect your free GPU quota.
+> **English Summary**: EasyKaggle-T4 Studio is a Windows desktop workbench (`PySide6`) that turns free cloud GPUs—**ModelScope AMD 192GB VRAM / 200GB RAM (ROCm, 100 hrs free, full native BF16)**, **Kaggle dual Tesla T4×2 (30GB VRAM, 31GB RAM, 30 hrs/week)**, and **Google Colab free T4 (15GB VRAM)**—into a unified local-feeling studio for **AI image generation (7 models), AI video (T2V/I2V), voice cloning/TTS (5 engines), and FFmpeg A/V muxing**, with multi-GPU / high-VRAM slot isolation, automatic local media download, and a cloud-side idle auto-shutdown watchdog.
 
 > 🙏 **开源致谢（Attribution）**：本项目的本地桌面端交互设计与「本地客户端 + 云端 GPU + 闲置休眠」架构理念，借鉴并二次改造自开源项目 **[`jayson-panganiban/easycolab`](https://github.com/jayson-panganiban/easycolab)**（Apache-2.0 协议）。原版面向 Google Colab 付费大显存实例（96GB G4 / H100 / A100）；本项目针对**零付费门槛的免费 T4 与 Kaggle 双卡 T4×2** 做了全面重构、多算力节点扩展与 OOM/排队避坑适配。
 
@@ -60,16 +60,15 @@ flowchart LR
 
 ---
 
-## 📊 Kaggle 免费双卡 T4×2 vs Google Colab 免费 T4
+## 📊 免费云端算力三平台对比
 
-| 对比项 | Kaggle Notebook（免费双卡 T4×2） | Google Colab（免费单卡 T4） |
-| :--- | :--- | :--- |
-| **GPU 显存** | `2 × Tesla T4`（约 **29.2 GB**，支持双卡隔离） | `1 × Tesla T4`（约 **15 GB**） |
-| **系统内存 (RAM)** | **~31.3 GB**（告别 SDXL / 视频内存 OOM） | **~12.7 GB**（需严格控制 CPU 内存） |
-| **免费额度** | **每周 30 小时**（精确可见剩余时长） | 动态限额 |
-| **实测开机速度** | 交互热池约 **25 秒**（避开批处理长队列） | 约 10~30 秒 |
-| **可用临时磁盘** | `/kaggle/working` 约 **19.5 GB** | ~70~100 GB |
-| **前置要求** | Kaggle 账号手机号验证（用于开启 `Internet`） | Google 账号登录 |
+| 对比项 | 魔搭 ModelScope（AMD 192G / NV 24G） | Kaggle Notebook（双卡 T4×2） | Google Colab（单卡 T4） |
+| :--- | :--- | :--- | :--- |
+| **GPU 显存** | **AMD 192 GB (ROCm)** / NV 24 GB | `2 × Tesla T4`（约 **29.2 GB**） | `1 × Tesla T4`（约 **15 GB**） |
+| **系统内存 (RAM)** | **200 GB**（NV 版 32 GB） | **~31.3 GB** | **~12.7 GB** |
+| **推理精度策略** | **自动满血原版 BF16**（跳过 4-bit/bnb，极速高画质） | SDXL/Kolors FP16 + FLUX/视频 4-bit | SDXL CUDA 直载 + FLUX/视频 4-bit |
+| **免费额度** | **AMD 100 小时** + NV 36 小时 | **每周 30 小时** | 动态限额 |
+| **持久盘与网络** | `/mnt/workspace` 持久盘 + 国内 `hf-mirror` + `cloudflared` 隧道 | 临时盘 `19.5 GB` + `gradio.live` | 可挂 Google Drive + `gradio.live` |
 
 ---
 
@@ -126,6 +125,7 @@ python build_exe.py
 | `easycolab_t4_app.py` | 云端多模态 Gradio 服务端（7 生图 + 2 视频 + 5 语音 + FFmpeg 合成 + 双卡隔离 + 闲置看门狗） |
 | `kaggle_bridge.py` | Kaggle API 桥接层（支持新版 `KGAT_` Token 与 `kaggle.json`、实时 GPU 额度查询、2s Quick Save、排队清理与信标回传） |
 | `t4_colab_bridge.py` | Google Colab 桥接层（OAuth 多账号本地归档切换、免网页唤醒与实例释放） |
+| `EasyColab_ModelScope_AMD192G.ipynb` | 魔搭 ModelScope AMD 192G (ROCm) / NV 24G 专版 Notebook（满血 BF16 + 国内镜像 + `cloudflared` 隧道） |
 | `EasyColab_Kaggle_T4x2.ipynb` | Kaggle 双卡 T4×2 手动上传/独立运行专版 Notebook |
 | `EasyColab_T4_Server.ipynb` | Google Colab 免费 T4 手动上传/独立运行专版 Notebook |
 | `build_exe.py` | PyInstaller `--onedir` 绿色版 `.exe` 与 `.zip` 一键构建脚本 |

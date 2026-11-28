@@ -92,7 +92,9 @@ KAGGLE_BRIDGE_PY = APP_DIR / "kaggle_bridge.py"
 SERVER_PY = _resolve_asset("easycolab_t4_app.py")
 NOTEBOOK_IPYNB = _resolve_asset("EasyColab_T4_Server.ipynb")
 KAGGLE_NOTEBOOK_IPYNB = _resolve_asset("EasyColab_Kaggle_T4x2.ipynb")
+MODELSCOPE_NOTEBOOK_IPYNB = _resolve_asset("EasyColab_ModelScope_AMD192G.ipynb")
 DEFAULT_KAGGLE_NB_URL = "https://www.kaggle.com/code"
+DEFAULT_MODELSCOPE_URL = "https://www.modelscope.cn/my/mynotebook"
 
 LOCAL_OUT_ROOT = Path(os.path.expanduser("~")) / "Videos" / "EasyColab_T4"
 LOCAL_IMG_DIR = LOCAL_OUT_ROOT / "images"
@@ -334,16 +336,17 @@ QTabBar::tab:selected {
 class EasyColabT4Desktop(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("EasyKaggle-T4 Studio · Colab T4 & Kaggle 双卡 T4×2 多模态桌面工作台")
+        self.setWindowTitle("EasyKaggle-T4 Studio · Colab T4 / Kaggle T4×2 / 魔搭 AMD 192G 多模态桌面工作台")
         self.resize(1380, 860)
         self.setStyleSheet(DARK_QSS)
 
         self.gradio_url: str = ""
         self.active_node: str = "colab"
-        self.node_urls: dict = {"colab": "", "kaggle": "", "custom": ""}
+        self.node_urls: dict = {"colab": "", "kaggle": "", "modelscope": "", "custom": ""}
         self.kaggle_nb_url: str = ""
         self.client: Any = None
         self.active_workers: List[QThread] = []
+        self._ms_listen_token: int = 0
 
         self.last_img_path: Optional[Path] = None
         self.last_vid_path: Optional[Path] = None
@@ -385,7 +388,7 @@ class EasyColabT4Desktop(QMainWindow):
 
         title_lbl = QLabel("⚡ EasyKaggle-T4 Studio")
         title_lbl.setFont(QFont("Microsoft YaHei UI", 14, QFont.Bold))
-        sub_lbl = QLabel("Colab T4 & Kaggle 双卡 T4×2 · 多模态工作台")
+        sub_lbl = QLabel("Colab T4 · Kaggle T4×2 · 魔搭 AMD 192G")
         sub_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
         left_lay.addWidget(title_lbl)
         left_lay.addWidget(sub_lbl)
@@ -399,6 +402,7 @@ class EasyColabT4Desktop(QMainWindow):
         self.node_combo = QComboBox()
         self.node_combo.addItem("Google Colab (免费 T4 · 15GB)", "colab")
         self.node_combo.addItem("Kaggle Notebook (双卡 T4×2 · 30GB)", "kaggle")
+        self.node_combo.addItem("魔搭 ModelScope (AMD 192G / NV 24G)", "modelscope")
         self.node_combo.addItem("自定义算力节点 (其他云 / 本地)", "custom")
         node_row.addWidget(self.node_combo, stretch=1)
         auth_lay.addLayout(node_row)
@@ -474,7 +478,40 @@ class EasyColabT4Desktop(QMainWindow):
         kaggle_lay.addWidget(self.kaggle_auth_lbl)
         self.node_stack.addWidget(kaggle_page)
 
-        # Page 2: 自定义节点
+        # Page 2: 魔搭 ModelScope (AMD 192G / NV 24G)
+        ms_page = QWidget()
+        ms_lay = QVBoxLayout(ms_page)
+        ms_lay.setContentsMargins(0, 4, 0, 0)
+        ms_info = QLabel(
+            "🔥 AMD 192G 显存 · 200G 内存 · 100h免费\n"
+            "自动满血 BF16（跳过 4-bit）+ 国内镜像 + 隧道自动回传"
+        )
+        ms_info.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        ms_info.setWordWrap(True)
+        ms_lay.addWidget(ms_info)
+
+        self.btn_ms_copy_and_listen = QPushButton("🚀 复制一键启动 Cell（自动监听直连）")
+        self.btn_ms_copy_and_listen.setObjectName("PrimaryBtn")
+        self.btn_ms_copy_and_listen.setMinimumHeight(36)
+        ms_lay.addWidget(self.btn_ms_copy_and_listen)
+
+        ms_web_row = QHBoxLayout()
+        self.btn_open_ms_web = QPushButton("🌐 魔搭 Notebook")
+        self.btn_locate_ms_ipynb = QPushButton("📄 魔搭专版")
+        ms_web_row.addWidget(self.btn_open_ms_web)
+        ms_web_row.addWidget(self.btn_locate_ms_ipynb)
+        ms_lay.addLayout(ms_web_row)
+
+        self.btn_ms_copy_sh = QPushButton("💻 复制 Terminal 终端启动命令")
+        ms_lay.addWidget(self.btn_ms_copy_sh)
+
+        self.ms_status_lbl = QLabel("💡 在魔搭点 AMD 192G「启动」→ 粘贴运行即可自动回传链接")
+        self.ms_status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.ms_status_lbl.setWordWrap(True)
+        ms_lay.addWidget(self.ms_status_lbl)
+        self.node_stack.addWidget(ms_page)
+
+        # Page 3: 自定义节点
         custom_page = QWidget()
         custom_lay = QVBoxLayout(custom_page)
         custom_lay.setContentsMargins(0, 4, 0, 0)
@@ -497,7 +534,7 @@ class EasyColabT4Desktop(QMainWindow):
         conn_box = QGroupBox("2. 当前节点服务连接")
         conn_lay = QVBoxLayout(conn_box)
         self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("粘贴 https://xxxx.gradio.live")
+        self.url_input.setPlaceholderText("粘贴 gradio.live / trycloudflare.com 链接")
         conn_lay.addWidget(self.url_input)
 
         conn_btn_row = QHBoxLayout()
@@ -600,6 +637,12 @@ class EasyColabT4Desktop(QMainWindow):
             lambda: subprocess.Popen(["explorer", "/select,", str(KAGGLE_NOTEBOOK_IPYNB)])
         )
         self.btn_bind_kaggle_json.clicked.connect(self.bind_kaggle_json)
+        self.btn_ms_copy_and_listen.clicked.connect(self.copy_modelscope_launcher_cell_and_listen)
+        self.btn_open_ms_web.clicked.connect(lambda: open_path_in_os(DEFAULT_MODELSCOPE_URL))
+        self.btn_locate_ms_ipynb.clicked.connect(
+            lambda: subprocess.Popen(["explorer", "/select,", str(MODELSCOPE_NOTEBOOK_IPYNB)])
+        )
+        self.btn_ms_copy_sh.clicked.connect(self.copy_modelscope_terminal_cmd)
         self.btn_locate_server_py.clicked.connect(
             lambda: subprocess.Popen(["explorer", "/select,", str(SERVER_PY)])
         )
@@ -1157,6 +1200,8 @@ class EasyColabT4Desktop(QMainWindow):
         k = node_key or self.active_node
         if k == "kaggle":
             return "Kaggle 双卡 T4×2"
+        if k == "modelscope":
+            return "魔搭 ModelScope (AMD 192G / NV 24G)"
         if k == "custom":
             return "自定义算力节点"
         return "Colab 免费 T4"
@@ -1232,6 +1277,263 @@ class EasyColabT4Desktop(QMainWindow):
             )
         except Exception as e:
             QMessageBox.warning(self, "生成启动代码失败", str(e))
+
+    # ------------------------------------------------------------------
+    # 魔搭 ModelScope (AMD 192G ROCm / NV 24G) 启动与自动回传连接
+    # ------------------------------------------------------------------
+    def _create_relay_beacon(self) -> Tuple[str, str]:
+        import uuid
+        import requests
+
+        ppng_ch = "ecms_" + uuid.uuid4().hex
+        beacon_url = ""
+        for _ in range(2):
+            try:
+                r = requests.post(
+                    "https://api.restful-api.dev/objects",
+                    json={"name": "easykaggle_modelscope", "data": {"status": "waiting", "url": "", "logs": []}},
+                    timeout=8,
+                )
+                if r.status_code in (200, 201):
+                    oid = (r.json() or {}).get("id")
+                    if oid:
+                        beacon_url = f"https://api.restful-api.dev/objects/{oid}"
+                        break
+            except Exception:
+                time.sleep(0.5)
+        return beacon_url, ppng_ch
+
+    def _build_modelscope_launcher_cell(self, beacon_url: str = "", ppng_ch: str = "") -> str:
+        app_bytes = SERVER_PY.read_text(encoding="utf-8").encode("utf-8")
+        b64_payload = base64.b64encode(zlib.compress(app_bytes, 9)).decode("ascii")
+        ppng_url = f"https://ppng.io/{ppng_ch}" if ppng_ch else ""
+        lines = [
+            "# EasyKaggle-T4 Studio · 魔搭 ModelScope (AMD 192G ROCm / NV 24G) 一键启动 Cell",
+            "import base64, json, os, re, shutil, stat, subprocess, sys, threading, time, urllib.request, zlib",
+            f"_PAYLOAD = {b64_payload!r}",
+            f"_BEACON_URL = {beacon_url!r}",
+            f"_PPNG_URL = {ppng_url!r}",
+            "_WS = '/mnt/workspace' if os.path.isdir('/mnt/workspace') else os.getcwd()",
+            "_APP_PATH = os.path.join(_WS, 'easycolab_t4_app.py')",
+            "_LOGS = []",
+            "_FOUND_URL = ''",
+            "",
+            "def _push_beacon(msg='', url=''):",
+            "    global _FOUND_URL",
+            "    if msg:",
+            "        print(msg, flush=True)",
+            "        _LOGS.append(msg)",
+            "    if url:",
+            "        _FOUND_URL = url",
+            "    if _BEACON_URL:",
+            "        body = json.dumps({'name': 'easykaggle_modelscope', 'data': {'status': 'ready' if _FOUND_URL else 'booting', 'url': _FOUND_URL, 'logs': _LOGS[-12:]}}).encode('utf-8')",
+            "        for _ in range(2):",
+            "            try:",
+            "                req = urllib.request.Request(_BEACON_URL, data=body, headers={'Content-Type': 'application/json'}, method='PUT')",
+            "                urllib.request.urlopen(req, timeout=8).read()",
+            "                break",
+            "            except Exception:",
+            "                time.sleep(0.6)",
+            "    if url and _PPNG_URL:",
+            "        def _send():",
+            "            try:",
+            "                urllib.request.urlopen(urllib.request.Request(_PPNG_URL, data=('WAKE_URL:' + url).encode('utf-8'), method='POST'), timeout=20).read()",
+            "            except Exception:",
+            "                pass",
+            "        threading.Thread(target=_send, daemon=True).start()",
+            "",
+            "os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')",
+            "os.makedirs(_WS, exist_ok=True)",
+            "with open(_APP_PATH, 'wb') as _f:",
+            "    _f.write(zlib.decompress(base64.b64decode(_PAYLOAD)))",
+            "",
+            "import torch",
+            "_is_rocm = bool(getattr(torch.version, 'hip', None))",
+            "_vram_gb = (torch.cuda.get_device_properties(0).total_memory / (1024**3)) if torch.cuda.is_available() else 0.0",
+            "_gname = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'",
+            "_push_beacon(f'WAKE_LOG: ✅ 魔搭已就绪！GPU={_gname} ({_vram_gb:.1f}GB) | ROCm={_is_rocm} | 持久目录={_WS}')",
+            "",
+            "# 保护镜像预装的 ROCm/CUDA PyTorch，绝不重装 torch；ROCm/大显存跳过 bitsandbytes 与 sdnq",
+            "_need_mods = ['diffusers', 'transformers', 'accelerate', 'huggingface_hub', 'hf_transfer', 'gradio', 'edge_tts', 'imageio', 'av', 'psutil']",
+            "if (not _is_rocm) and _vram_gb < 48:",
+            "    _need_mods += ['bitsandbytes', 'sdnq']",
+            "_missing = []",
+            "for _m in _need_mods:",
+            "    try:",
+            "        __import__(_m)",
+            "    except ImportError:",
+            "        _missing.append(_m)",
+            "if _missing:",
+            "    _push_beacon('WAKE_LOG: 📦 首次运行正在通过国内源安装依赖（保留原版 ROCm PyTorch）...')",
+            "    _pkgs = ['diffusers>=0.33.0', 'transformers', 'accelerate', 'huggingface_hub', 'hf_transfer', 'ftfy', 'sentencepiece', 'imageio', 'imageio-ffmpeg', 'av', 'psutil', 'gradio', 'edge-tts']",
+            "    if (not _is_rocm) and _vram_gb < 48:",
+            "        _pkgs += ['bitsandbytes', 'sdnq']",
+            "    _r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--upgrade-strategy', 'only-if-needed', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com'] + _pkgs, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "    if _r.returncode != 0:",
+            "        _r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--upgrade-strategy', 'only-if-needed'] + _pkgs, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "        if _r.returncode != 0:",
+            "            print(_r.stdout[-3000:], flush=True)",
+            "            raise subprocess.CalledProcessError(_r.returncode, _r.args)",
+            "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', 'f5-tts'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)",
+            "    _push_beacon('WAKE_LOG: ✅ 依赖安装完成！')",
+            "",
+            "# 准备 cloudflared 免费公网隧道（魔搭国内机房比 gradio.live 更稳定；失败自动退回 gradio.live）",
+            "_cf_bin = shutil.which('cloudflared') or os.path.join(_WS, 'cloudflared')",
+            "if not os.path.isfile(_cf_bin):",
+            "    _push_beacon('WAKE_LOG: 🌐 正在获取 cloudflared 公网穿透工具...')",
+            "    for _cf_url in (",
+            "        'https://gh-proxy.com/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',",
+            "        'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',",
+            "    ):",
+            "        try:",
+            "            urllib.request.urlretrieve(_cf_url, _cf_bin)",
+            "            if os.path.getsize(_cf_bin) > 5_000_000:",
+            "                os.chmod(_cf_bin, os.stat(_cf_bin).st_mode | stat.S_IEXEC)",
+            "                break",
+            "        except Exception:",
+            "            if os.path.exists(_cf_bin): os.remove(_cf_bin)",
+            "",
+            "_use_cf = os.path.isfile(_cf_bin) and os.path.getsize(_cf_bin) > 5_000_000",
+            "_env = os.environ.copy()",
+            "_env['EASYCOLAB_NO_SHARE'] = '1' if _use_cf else '0'",
+            "_env['EASYCOLAB_PORT'] = '7860'",
+            "_push_beacon('WAKE_LOG: 🚀 正在启动 EasyKaggle 服务端与公网隧道...')",
+            "_app_proc = subprocess.Popen([sys.executable, '-u', _APP_PATH], cwd=_WS, env=_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')",
+            "",
+            "_cf_proc = None",
+            "_url_re = re.compile(r'https://[a-zA-Z0-9.-]+\\.(?:trycloudflare\\.com|gradio\\.live)')",
+            "_sent_url = False",
+            "def _emit_if_url(_txt):",
+            "    global _sent_url",
+            "    if not _sent_url:",
+            "        _m = _url_re.search(_txt)",
+            "        if _m:",
+            "            _u = _m.group(0)",
+            "            _sent_url = True",
+            "            _push_beacon(f'WAKE_LOG: 🎉 公网链接已就绪：{_u}', url=_u)",
+            "",
+            "def _pump_app():",
+            "    for _l in _app_proc.stdout:",
+            "        sys.stdout.write(_l); sys.stdout.flush()",
+            "        _emit_if_url(_l)",
+            "threading.Thread(target=_pump_app, daemon=True).start()",
+            "",
+            "if _use_cf:",
+            "    time.sleep(3)",
+            "    _cf_proc = subprocess.Popen([_cf_bin, 'tunnel', '--url', 'http://127.0.0.1:7860', '--no-autoupdate'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')",
+            "    for _l in _cf_proc.stdout:",
+            "        if 'trycloudflare.com' in _l:",
+            "            print(_l.strip(), flush=True)",
+            "        _emit_if_url(_l)",
+            "        if _app_proc.poll() is not None:",
+            "            break",
+            "_app_proc.wait()",
+            "if _cf_proc and _cf_proc.poll() is None:",
+            "    _cf_proc.terminate()",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def _start_modelscope_beacon_listener(self, beacon_url: str, ppng_ch: str):
+        self._ms_listen_token += 1
+        my_tok = self._ms_listen_token
+        self.ms_status_lbl.setText("📡 正在监听魔搭回传公网链接（运行后自动直连）...")
+        self.ms_status_lbl.setStyleSheet("color: #38bdf8; font-size: 12px;")
+
+        def _poll():
+            import threading as _th
+            import requests
+
+            ppng_res = {}
+            if ppng_ch:
+                def _listen_ppng():
+                    try:
+                        r = requests.get(f"https://ppng.io/{ppng_ch}", timeout=600)
+                        if r.status_code == 200 and r.text.strip().startswith("WAKE_URL:"):
+                            ppng_res["url"] = r.text.strip().split("WAKE_URL:", 1)[1].strip()
+                    except Exception:
+                        pass
+                _th.Thread(target=_listen_ppng, daemon=True).start()
+
+            deadline = time.time() + 600
+            seen = set()
+            while time.time() < deadline:
+                if self._ms_listen_token != my_tok:
+                    return {"cancelled": True}
+                if ppng_res.get("url"):
+                    return {"url": ppng_res["url"]}
+                if beacon_url:
+                    try:
+                        rb = requests.get(beacon_url, timeout=8)
+                        if rb.status_code == 200:
+                            bdata = (rb.json() or {}).get("data") or {}
+                            for lg in bdata.get("logs") or []:
+                                if lg and lg not in seen:
+                                    seen.add(lg)
+                            u = (bdata.get("url") or "").strip()
+                            if u.startswith("http"):
+                                return {"url": u}
+                    except Exception:
+                        pass
+                time.sleep(2.5)
+            return {"timeout": True}
+
+        def _done(res: dict):
+            if res.get("cancelled"):
+                return
+            u = (res.get("url") or "").strip()
+            if u.startswith("http"):
+                self.ms_status_lbl.setText(f"🟢 已自动捕获魔搭公网链接：{u}")
+                self.ms_status_lbl.setStyleSheet("color: #22c55e; font-size: 12px;")
+                self.url_input.setText(u)
+                self._save_settings()
+                self.log(f"🎉 已自动收到魔搭 ModelScope 链接并开始直连：{u}")
+                self.connect_gradio()
+            else:
+                self.ms_status_lbl.setText("ℹ️ 监听超时，可直接把终端打印的公网链接贴到下方连接")
+                self.ms_status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+
+        w = CallableWorker(_poll)
+        w.succeeded.connect(_done)
+        w.failed.connect(lambda e: self.log(f"⚠️ 魔搭回传监听异常：{e}"))
+        self._launch_worker(w)
+
+    def copy_modelscope_launcher_cell_and_listen(self):
+        try:
+            beacon_url, ppng_ch = self._create_relay_beacon()
+            code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
+            QApplication.clipboard().setText(code)
+            self.log("📋 已复制魔搭 AMD 192G / NV 24G 一键启动 Cell 到剪贴板，并已开启自动回传监听。")
+            self._start_modelscope_beacon_listener(beacon_url, ppng_ch)
+            QMessageBox.information(
+                self,
+                "已复制魔搭一键启动代码（自动监听中）",
+                "已把魔搭 ModelScope 一键启动代码复制到剪贴板，且本地桌面端已开始自动监听回传！\n\n"
+                "3 步即可跑通 AMD 192G 满血 BF16：\n"
+                "1. 点击上方「🌐 魔搭 Notebook」→ 启动你的 AMD GPU (192G) 或 NVIDIA (24G) 实例。\n"
+                "2. 进入 JupyterLab 新建一个 Python Notebook，粘贴（Ctrl+V）并运行。\n"
+                "3. 服务拉起后（约 1~2 分钟），本地桌面端会自动捕获 trycloudflare.com / gradio.live 链接并直连！",
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "生成魔搭启动代码失败", str(e))
+
+    def copy_modelscope_terminal_cmd(self):
+        try:
+            beacon_url, ppng_ch = self._create_relay_beacon()
+            code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
+            b64_cmd = base64.b64encode(code.encode("utf-8")).decode("ascii")
+            sh_cmd = f"python3 -c \"import base64; exec(base64.b64decode('{b64_cmd}').decode('utf-8'))\""
+            QApplication.clipboard().setText(sh_cmd)
+            self.log("💻 已复制魔搭 Terminal 一行启动命令到剪贴板，并已开启自动回传监听。")
+            self._start_modelscope_beacon_listener(beacon_url, ppng_ch)
+            QMessageBox.information(
+                self,
+                "已复制 Terminal 一行命令（自动监听中）",
+                "已将魔搭 Terminal 一行启动命令复制到剪贴板！\n\n"
+                "在魔搭实例里打开 Terminal（终端），直接粘贴回车即可运行；\n"
+                "启动完成后本地桌面端会自动捕获公网链接并连接。",
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "生成终端命令失败", str(e))
 
     def refresh_kaggle_status(self):
         if (not IS_FROZEN) and (not KAGGLE_BRIDGE_PY.is_file()):
@@ -1427,7 +1729,7 @@ class EasyColabT4Desktop(QMainWindow):
                 data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
                 saved_urls = data.get("node_urls")
                 if isinstance(saved_urls, dict):
-                    for k in ("colab", "kaggle", "custom"):
+                    for k in ("colab", "kaggle", "modelscope", "custom"):
                         v = (saved_urls.get(k) or "").strip()
                         if v:
                             self.node_urls[k] = v
@@ -1441,7 +1743,7 @@ class EasyColabT4Desktop(QMainWindow):
                     self.kaggle_nb_input.setText(k_nb)
 
                 active = (data.get("active_node") or "colab").strip()
-                if active not in ("colab", "kaggle", "custom"):
+                if active not in ("colab", "kaggle", "modelscope", "custom"):
                     active = "colab"
                 self.active_node = active
 
@@ -1759,6 +2061,46 @@ class EasyColabT4Desktop(QMainWindow):
                     self.open_kaggle_web()
             return
 
+        if self.active_node == "modelscope":
+            if self.client is not None:
+                msg_prefix = "⏰ 已因闲置达到设定时间，正在自动关闭魔搭远端服务以节省额度..." if auto_triggered else "🛑 正在下发魔搭远端关机指令..."
+                self.log(msg_prefix)
+                cli = self.client
+
+                def _ms_shutdown():
+                    return cli.predict(api_name="/shutdown_server")
+
+                def _ms_done(res):
+                    self.client = None
+                    self.conn_state_lbl.setText("⚪ 已停止魔搭服务（请同步在魔搭网页点「停止」实例）")
+                    self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+                    self.log(f"✅ {res}")
+
+                def _ms_err(e):
+                    self.client = None
+                    self.conn_state_lbl.setText("⚪ 已断开魔搭连接（请在魔搭网页停止实例）")
+                    self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+                    self.log(f"⚠️ 魔搭远端关机反馈: {e}")
+
+                w = CallableWorker(_ms_shutdown)
+                w.succeeded.connect(_ms_done)
+                w.failed.connect(_ms_err)
+                self._launch_worker(w)
+                return
+
+            self.conn_state_lbl.setText("⚪ 已断开魔搭连接（请在魔搭网页点「停止」实例）")
+            self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
+            if not auto_triggered:
+                ans = QMessageBox.question(
+                    self,
+                    "停止魔搭实例提示",
+                    "请记得回到魔搭「我的 Notebook」页面点击「停止」以彻底释放 AMD 192G / NV 24G 免费时长。\n是否现在打开魔搭控制台？",
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if ans == QMessageBox.Yes:
+                    open_path_in_os(DEFAULT_MODELSCOPE_URL)
+            return
+
         if self.active_node == "custom":
             self.client = None
             self.conn_state_lbl.setText("⚪ 已断开自定义节点连接")
@@ -1790,7 +2132,7 @@ class EasyColabT4Desktop(QMainWindow):
     def connect_gradio(self):
         url = self.url_input.text().strip()
         if not url.startswith("http"):
-            QMessageBox.warning(self, "地址无效", "请先输入有效的 https://xxxx.gradio.live 地址！")
+            QMessageBox.warning(self, "地址无效", "请先输入有效的公网链接（如 https://xxxx.gradio.live 或 https://xxxx.trycloudflare.com）！")
             return
         self._save_settings()
         self.btn_connect.setEnabled(False)
