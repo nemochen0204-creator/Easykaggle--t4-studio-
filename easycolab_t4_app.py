@@ -1548,6 +1548,19 @@ def generate_cosyvoice2(
 # ==============================================================================
 # 4. 一键音视频合成（给无声 AI 视频配上人声旁白 / BGM，产出完整有声 MP4）
 # ==============================================================================
+def _ffmpeg_bin() -> str:
+    """优先使用系统 ffmpeg，缺失时回退到 imageio-ffmpeg 内置二进制（兼容无 apt 预装环境）。"""
+    sys_ff = shutil.which("ffmpeg")
+    if sys_ff:
+        return sys_ff
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
 @_track_task_fn
 def mux_video_audio(
     video_path: Optional[str],
@@ -1565,7 +1578,7 @@ def mux_video_audio(
     out_path = os.path.join(MUX_DIR, _timestamp_name("final_av", "mp4"))
 
     try:
-        cmd = ["ffmpeg", "-y"]
+        cmd = [_ffmpeg_bin(), "-y"]
         if loop_video_to_audio:
             cmd += ["-stream_loop", "-1"]
         cmd += ["-i", video_path]

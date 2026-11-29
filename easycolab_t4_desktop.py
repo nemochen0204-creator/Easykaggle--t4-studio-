@@ -97,6 +97,146 @@ DEFAULT_KAGGLE_NB_URL = "https://www.kaggle.com/code"
 DEFAULT_MODELSCOPE_URL = "https://www.modelscope.cn/my/mynotebook"
 DEFAULT_AMD_RADEON_URL = "https://developer.amd.com.cn/radeon/"
 
+IMAGE_MODEL_SPECS: Dict[str, dict] = {
+    "realvisxl": {
+        "api_key": "RealVisXL V5.0 Lightning (写实摄影极速 · 6步 · T4推荐)",
+        "steps": 6,
+        "cfg": 1.8,
+        "default_label": "RealVisXL V5.0 Lightning (写实摄影极速 · 6步 · T4推荐)",
+    },
+    "animagine4": {
+        "api_key": "Animagine XL 4.0 (二次元/日漫插画 · 25步)",
+        "steps": 25,
+        "cfg": 5.5,
+        "default_label": "Animagine XL 4.0 (二次元/日漫插画 · 25步)",
+    },
+    "z_image_turbo": {
+        "api_key": "Z-Image-Turbo (4-bit · 中英文/海报极强 · 9步 · 较慢)",
+        "steps": 9,
+        "cfg": 0.0,
+        "default_label": "Z-Image-Turbo (4-bit · 中英文/海报极强 · 9步 · 较慢)",
+    },
+    "flux_schnell": {
+        "api_key": "FLUX.1-schnell (4-bit NF4 · 开源旗舰极速 · 4步)",
+        "steps": 4,
+        "cfg": 0.0,
+        "default_label": "FLUX.1-schnell (4-bit NF4 · 开源旗舰极速 · 4步)",
+    },
+    "flux_dev": {
+        "api_key": "FLUX.1-dev (4-bit NF4 · 顶级画质 · 24步 · 需HF Token)",
+        "steps": 24,
+        "cfg": 3.5,
+        "default_label": "FLUX.1-dev (4-bit NF4 · 顶级画质 · 24步 · 需HF Token)",
+    },
+    "juggernaut_x": {
+        "api_key": "Juggernaut X v10 (电影级写实大片 · 28步)",
+        "steps": 28,
+        "cfg": 5.0,
+        "default_label": "Juggernaut X v10 (电影级写实大片 · 28步)",
+    },
+    "kolors": {
+        "api_key": "Kolors 可图 (FP16 · 原生中文/国潮写实 · 25步)",
+        "steps": 25,
+        "cfg": 5.0,
+        "default_label": "Kolors 可图 (FP16 · 原生中文/国潮写实 · 25步)",
+    },
+}
+
+VIDEO_MODEL_SPECS: Dict[str, dict] = {
+    "wan21": {
+        "api_key": "Wan2.1-T2V-1.3B (阿里万相 · 中/英文文生视频)",
+        "fps": 16,
+        "steps": 28,
+        "cfg": 5.0,
+        "default_label": "Wan2.1-T2V-1.3B (阿里万相 · 中/英文文生视频)",
+    },
+    "ltx_t2v": {
+        "api_key": "LTX-Video 2B (文生视频 · 快速出片)",
+        "fps": 24,
+        "steps": 28,
+        "cfg": 3.0,
+        "default_label": "LTX-Video 2B (文生视频 · 快速出片)",
+    },
+    "ltx_i2v": {
+        "api_key": "LTX-Video 2B (首帧图生视频 · I2V)",
+        "fps": 24,
+        "steps": 28,
+        "cfg": 3.0,
+        "default_label": "LTX-Video 2B (首帧图生视频 · I2V)",
+    },
+}
+
+AUDIO_ENGINE_ORDER = ("edge", "f5", "gpt_sovits", "indextts2", "cosyvoice2")
+
+NODE_CAPABILITIES: Dict[str, dict] = {
+    "colab": {
+        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x"],
+        "vid_ids": ["wan21", "ltx_t2v", "ltx_i2v"],
+        "aud_ids": ["edge", "f5", "gpt_sovits", "indextts2"],
+        "img_hint": "🟢 Colab T4 (15G显存/12.7G内存)：已隐藏超内存必崩的 Kolors 可图，其余 6 款走 FP16 / 4-bit 稳跑",
+        "vid_hint": "🟢 Colab T4：已开启 4-bit 文本编码器防爆内存，推荐优先使用 640×384 (33~49 帧)",
+        "aud_hint": "🟢 Colab T4：支持 4 款稳跑语音引擎；已隐藏依赖 conda/pynini 的 CosyVoice 2",
+    },
+    "kaggle": {
+        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x", "kolors"],
+        "vid_ids": ["wan21", "ltx_t2v", "ltx_i2v"],
+        "aud_ids": ["edge", "f5", "gpt_sovits", "indextts2", "cosyvoice2"],
+        "img_hint": "🟢 Kaggle 双卡 T4×2 (30G显存/31.3G内存)：内存充裕，全部 7 款生图模型均可运行",
+        "vid_hint": "🟢 Kaggle 双卡 T4×2：GPU0 负责视频生成，支持全部 3 款模型与 480P 高清",
+        "aud_hint": "🟢 Kaggle 双卡 T4×2：全部 5 款语音引擎可用，克隆引擎自动隔离至 GPU1，与生图并行不抢显存",
+    },
+    "modelscope": {
+        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "juggernaut_x", "kolors"],
+        "img_labels": {
+            "realvisxl": "RealVisXL V5.0 Lightning (FP16 常驻极速 · 6步)",
+            "animagine4": "Animagine XL 4.0 (FP16 常驻 · 二次元插画 · 25步)",
+            "z_image_turbo": "Z-Image-Turbo (满血原版 BF16 常驻 · 中英文/海报 · 9步)",
+            "flux_schnell": "FLUX.1-schnell (满血原版 BF16 常驻 · 开源极速 · 4步)",
+            "juggernaut_x": "Juggernaut X v10 (FP16 常驻 · 电影级写实 · 28步)",
+            "kolors": "Kolors 可图 (FP16 常驻 · 原生中文/国潮 · 25步)",
+        },
+        "vid_ids": ["wan21", "ltx_t2v", "ltx_i2v"],
+        "vid_labels": {
+            "wan21": "Wan2.1-T2V-1.3B (满血 BF16 · 中/英文文生视频)",
+            "ltx_t2v": "LTX-Video 2B (满血 BF16 · 文生视频)",
+            "ltx_i2v": "LTX-Video 2B (满血 BF16 · 首帧图生视频 I2V)",
+        },
+        "aud_ids": ["edge"],
+        "img_hint": "🔴 魔搭 ROCm (192G/200G)：自动跳过 4-bit 跑满血 BF16；已隐藏需 HF 授权的 FLUX.1-dev",
+        "vid_hint": "🔴 魔搭 ROCm：支持全系满血 BF16 视频生成与 I2V（配合 Edge-TTS 与 FFmpeg 一键成片）",
+        "aud_hint": "🔴 魔搭 ROCm (Py3.12)：已仅显示稳跑的 Edge-TTS；不兼容 ROCm/Py3.12 的克隆仓库已自动隐藏",
+    },
+    "amd_radeon": {
+        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "juggernaut_x", "kolors"],
+        "img_labels": {
+            "realvisxl": "RealVisXL V5.0 Lightning (FP16 极速 · 6步 · 强烈推荐)",
+            "animagine4": "Animagine XL 4.0 (FP16 · 二次元插画 · 25步)",
+            "z_image_turbo": "Z-Image-Turbo (满血 BF16 · 中英文/海报 · 9步)",
+            "flux_schnell": "FLUX.1-schnell (满血 BF16 · 需≥32G显存 offload · 4步)",
+            "juggernaut_x": "Juggernaut X v10 (FP16 · 电影级写实 · 28步)",
+            "kolors": "Kolors 可图 (FP16 + 55G内存 offload · 中文国潮 · 25步)",
+        },
+        "vid_ids": ["wan21", "ltx_t2v", "ltx_i2v"],
+        "vid_labels": {
+            "wan21": "Wan2.1-T2V-1.3B (满血 BF16 · 55G内存 offload)",
+            "ltx_t2v": "LTX-Video 2B (满血 BF16 · 文生视频)",
+            "ltx_i2v": "LTX-Video 2B (满血 BF16 · 首帧图生视频 I2V)",
+        },
+        "aud_ids": ["edge"],
+        "img_hint": "🔴 AMD Radeon Cloud (1 GPU · 16核 55GB · ROCm 7.2)：原生 BF16 + 55G offload；已隐藏需 HF 授权的 FLUX.1-dev",
+        "vid_hint": "🔴 AMD Radeon Cloud：Wan2.1-1.3B 与 LTX-Video 2B 支持满血 BF16 + 55G 内存 offload 稳跑",
+        "aud_hint": "🔴 AMD Radeon Cloud (ROCm 7.2 · Py3.12)：已仅显示稳跑的 Edge-TTS；不兼容的克隆仓库已自动隐藏",
+    },
+    "custom": {
+        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x", "kolors"],
+        "vid_ids": ["wan21", "ltx_t2v", "ltx_i2v"],
+        "aud_ids": ["edge", "f5", "gpt_sovits", "indextts2", "cosyvoice2"],
+        "img_hint": "🖥️ 自定义节点：已显示全部 7 款生图模型（精度与显存策略由远端硬件自动适配）",
+        "vid_hint": "🖥️ 自定义节点：已显示全部 3 款视频模式",
+        "aud_hint": "🖥️ 自定义节点：已显示全部 5 款语音引擎（需远端已安装对应依赖）",
+    },
+}
+
 LOCAL_OUT_ROOT = Path(os.path.expanduser("~")) / "Videos" / "EasyColab_T4"
 LOCAL_IMG_DIR = LOCAL_OUT_ROOT / "images"
 LOCAL_VID_DIR = LOCAL_OUT_ROOT / "videos"
@@ -362,6 +502,7 @@ class EasyColabT4Desktop(QMainWindow):
 
         self._build_ui()
         self._load_settings()
+        self._apply_node_capabilities(self.active_node)
         self.idle_timer.start()
         self.refresh_auth_status()
         self.refresh_kaggle_status()
@@ -703,18 +844,12 @@ class EasyColabT4Desktop(QMainWindow):
         lay = QVBoxLayout(w)
 
         form = QFormLayout()
+        self.img_node_hint_lbl = QLabel("")
+        self.img_node_hint_lbl.setStyleSheet("color: #38bdf8; font-size: 12px; padding-bottom: 2px;")
+        self.img_node_hint_lbl.setWordWrap(True)
+        lay.addWidget(self.img_node_hint_lbl)
+
         self.img_model = QComboBox()
-        self.img_model.addItems(
-            [
-                "RealVisXL V5.0 Lightning (写实摄影极速 · 6步 · T4推荐)",
-                "Animagine XL 4.0 (二次元/日漫插画 · 25步)",
-                "Z-Image-Turbo (4-bit · 中英文/海报极强 · 9步 · 较慢)",
-                "FLUX.1-schnell (4-bit NF4 · 开源旗舰极速 · 4步)",
-                "FLUX.1-dev (4-bit NF4 · 顶级画质 · 24步 · 需HF Token)",
-                "Juggernaut X v10 (电影级写实大片 · 28步)",
-                "Kolors 可图 (FP16 · 原生中文/国潮写实 · 25步)",
-            ]
-        )
         form.addRow("生图模型:", self.img_model)
 
         self.img_ratio = QComboBox()
@@ -755,37 +890,44 @@ class EasyColabT4Desktop(QMainWindow):
         p3 = QPushButton("模板: 赛博二次元")
         p4 = QPushButton("模板: FLUX极速大片")
         p5 = QPushButton("模板: Kolors中文国潮")
+        self.img_preset_buttons = {
+            "z_image_turbo": p1,
+            "realvisxl": p2,
+            "animagine4": p3,
+            "flux_schnell": p4,
+            "kolors": p5,
+        }
         p1.clicked.connect(
             lambda: self._fill_img_preset(
-                2,
+                "z_image_turbo",
                 "电影级写实摄影，一位身穿红色刺绣汉服的中国年轻女子站在西安大雁塔夜景前，手持折扇，灯笼暖光映照面部，海报顶部有精致金色书法字「长安夜」，超高清细节",
                 "",
             )
         )
         p2.clicked.connect(
             lambda: self._fill_img_preset(
-                0,
+                "realvisxl",
                 "Cinematic editorial portrait photography of a young woman in a cozy rainy Tokyo cafe at night, warm tungsten bokeh lights, 85mm lens, f/1.4, natural skin texture",
                 "low quality, blurry, deformed, cartoon, watermark",
             )
         )
         p3.clicked.connect(
             lambda: self._fill_img_preset(
-                1,
+                "animagine4",
                 "masterpiece, best quality, 1girl, silver hair, cyberpunk jacket, standing on neon rooftop overlooking rainy city at night, glowing holograms",
                 "lowres, bad anatomy, bad hands, worst quality, blurry",
             )
         )
         p4.clicked.connect(
             lambda: self._fill_img_preset(
-                3,
+                "flux_schnell",
                 "Cinematic macro photography of a crystal glass mechanical watch resting on dark volcanic moss, dramatic studio rim light, razor sharp focus, 8k editorial commercial shoot",
                 "",
             )
         )
         p5.clicked.connect(
             lambda: self._fill_img_preset(
-                6,
+                "kolors",
                 "国潮电影级写实人像，江南水乡清晨薄雾中的古风少女撑油纸伞走过青石板桥，柔美晨光穿透柳枝，皮肤质感真实细腻，85mm大光圈浅景深",
                 "模糊，低画质，畸形手指，水印",
             )
@@ -831,14 +973,12 @@ class EasyColabT4Desktop(QMainWindow):
         lay = QVBoxLayout(w)
 
         form = QFormLayout()
+        self.vid_node_hint_lbl = QLabel("")
+        self.vid_node_hint_lbl.setStyleSheet("color: #38bdf8; font-size: 12px; padding-bottom: 2px;")
+        self.vid_node_hint_lbl.setWordWrap(True)
+        lay.addWidget(self.vid_node_hint_lbl)
+
         self.vid_model = QComboBox()
-        self.vid_model.addItems(
-            [
-                "Wan2.1-T2V-1.3B (阿里万相 · 中/英文文生视频)",
-                "LTX-Video 2B (文生视频 · 快速出片)",
-                "LTX-Video 2B (首帧图生视频 · I2V)",
-            ]
-        )
         form.addRow("视频模型:", self.vid_model)
 
         self.vid_res = QComboBox()
@@ -889,20 +1029,17 @@ class EasyColabT4Desktop(QMainWindow):
         preset_row = QHBoxLayout()
         vp1 = QPushButton("模板: 橘猫海滩(Wan中文)")
         vp2 = QPushButton("模板: 赛博夜景航拍(LTX)")
+        self.vid_preset_buttons = {"wan21": vp1, "ltx_t2v": vp2}
         vp1.clicked.connect(
-            lambda: (
-                self.vid_model.setCurrentIndex(0),
-                self.vid_prompt.setPlainText(
-                    "一只可爱的橘猫戴着小太阳镜坐在海边沙滩椅上，海浪轻轻拍打沙滩，夕阳金光洒满海面，镜头缓慢推近，电影级质感，自然动态"
-                ),
+            lambda: self._fill_vid_preset(
+                "wan21",
+                "一只可爱的橘猫戴着小太阳镜坐在海边沙滩椅上，海浪轻轻拍打沙滩，夕阳金光洒满海面，镜头缓慢推近，电影级质感，自然动态",
             )
         )
         vp2.clicked.connect(
-            lambda: (
-                self.vid_model.setCurrentIndex(1),
-                self.vid_prompt.setPlainText(
-                    "A cinematic drone tracking shot gliding over a glowing cyberpunk neon street in the rain at night, reflections shimmering on wet asphalt, photorealistic"
-                ),
+            lambda: self._fill_vid_preset(
+                "ltx_t2v",
+                "A cinematic drone tracking shot gliding over a glowing cyberpunk neon street in the rain at night, reflections shimmering on wet asphalt, photorealistic",
             )
         )
         preset_row.addWidget(vp1)
@@ -945,6 +1082,11 @@ class EasyColabT4Desktop(QMainWindow):
     def _build_audio_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
+
+        self.aud_node_hint_lbl = QLabel("")
+        self.aud_node_hint_lbl.setStyleSheet("color: #38bdf8; font-size: 12px; padding-bottom: 2px;")
+        self.aud_node_hint_lbl.setWordWrap(True)
+        lay.addWidget(self.aud_node_hint_lbl)
 
         self.aud_subtabs = QTabWidget()
 
@@ -1210,32 +1352,102 @@ class EasyColabT4Desktop(QMainWindow):
         if path:
             target_edit.setText(path)
 
-    def _fill_img_preset(self, idx: int, prompt: str, neg: str):
-        self.img_model.setCurrentIndex(idx)
+    def _fill_img_preset(self, img_id: str, prompt: str, neg: str):
+        spec = IMAGE_MODEL_SPECS.get(img_id)
+        if spec:
+            idx = self.img_model.findData(spec["api_key"])
+            if idx >= 0:
+                self.img_model.setCurrentIndex(idx)
         self.img_prompt.setPlainText(prompt)
         self.img_neg.setText(neg)
 
+    def _fill_vid_preset(self, vid_id: str, prompt: str):
+        spec = VIDEO_MODEL_SPECS.get(vid_id)
+        if spec:
+            idx = self.vid_model.findData(spec["api_key"])
+            if idx >= 0:
+                self.vid_model.setCurrentIndex(idx)
+        self.vid_prompt.setPlainText(prompt)
+
     def _on_img_model_changed(self, idx: int):
-        presets = [
-            (6, 1.8),    # RealVisXL Lightning
-            (25, 5.5),   # Animagine XL 4.0
-            (9, 0.0),    # Z-Image-Turbo
-            (4, 0.0),    # FLUX.1-schnell
-            (24, 3.5),   # FLUX.1-dev
-            (28, 5.0),   # Juggernaut X v10
-            (25, 5.0),   # Kolors
-        ]
-        if 0 <= idx < len(presets):
-            steps, cfg = presets[idx]
-            self.img_steps.setValue(steps)
-            self.img_cfg.setValue(cfg)
+        api_key = self.img_model.itemData(idx)
+        if not api_key:
+            return
+        for spec in IMAGE_MODEL_SPECS.values():
+            if spec["api_key"] == api_key:
+                self.img_steps.setValue(spec["steps"])
+                self.img_cfg.setValue(spec["cfg"])
+                break
 
     def _on_vid_model_changed(self, idx: int):
-        presets = [(16, 28, 5.0), (24, 28, 3.0), (24, 28, 3.0)]
-        fps, steps, cfg = presets[idx]
-        self.vid_fps.setValue(fps)
-        self.vid_steps.setValue(steps)
-        self.vid_cfg.setValue(cfg)
+        api_key = self.vid_model.itemData(idx)
+        if not api_key:
+            return
+        for spec in VIDEO_MODEL_SPECS.values():
+            if spec["api_key"] == api_key:
+                self.vid_fps.setValue(spec["fps"])
+                self.vid_steps.setValue(spec["steps"])
+                self.vid_cfg.setValue(spec["cfg"])
+                break
+
+    def _apply_node_capabilities(self, node_key: str):
+        """根据当前选择的算力节点动态刷新可用生图 / 视频 / 语音项目，隐藏无法拉起的项目。"""
+        caps = NODE_CAPABILITIES.get(node_key, NODE_CAPABILITIES["custom"])
+
+        # 1. 生图模型下拉与模板按钮
+        prev_img_key = self.img_model.currentData()
+        img_ids = caps["img_ids"]
+        img_labels = caps.get("img_labels", {})
+        self.img_model.blockSignals(True)
+        self.img_model.clear()
+        for mid in img_ids:
+            spec = IMAGE_MODEL_SPECS[mid]
+            disp = img_labels.get(mid, spec["default_label"])
+            self.img_model.addItem(disp, spec["api_key"])
+        restore_img_idx = self.img_model.findData(prev_img_key) if prev_img_key else -1
+        self.img_model.setCurrentIndex(restore_img_idx if restore_img_idx >= 0 else 0)
+        self.img_model.blockSignals(False)
+        self._on_img_model_changed(self.img_model.currentIndex())
+        for mid, btn in self.img_preset_buttons.items():
+            btn.setVisible(mid in img_ids)
+        self.img_node_hint_lbl.setText(caps["img_hint"])
+
+        # 2. 视频模型下拉与模板按钮
+        prev_vid_key = self.vid_model.currentData()
+        vid_ids = caps["vid_ids"]
+        vid_labels = caps.get("vid_labels", {})
+        self.vid_model.blockSignals(True)
+        self.vid_model.clear()
+        for vid in vid_ids:
+            spec = VIDEO_MODEL_SPECS[vid]
+            disp = vid_labels.get(vid, spec["default_label"])
+            self.vid_model.addItem(disp, spec["api_key"])
+        restore_vid_idx = self.vid_model.findData(prev_vid_key) if prev_vid_key else -1
+        self.vid_model.setCurrentIndex(restore_vid_idx if restore_vid_idx >= 0 else 0)
+        self.vid_model.blockSignals(False)
+        self._on_vid_model_changed(self.vid_model.currentIndex())
+        for vid, btn in self.vid_preset_buttons.items():
+            btn.setVisible(vid in vid_ids)
+        self.btn_send_img_i2v.setVisible("ltx_i2v" in vid_ids)
+        self.vid_node_hint_lbl.setText(caps["vid_hint"])
+
+        # 3. 语音引擎子标签页（隐藏不兼容或无法拉起的引擎）
+        aud_ids = set(caps["aud_ids"])
+        first_visible_tab = 0
+        found_visible = False
+        for tidx, engine_id in enumerate(AUDIO_ENGINE_ORDER):
+            visible = engine_id in aud_ids
+            self.aud_subtabs.setTabVisible(tidx, visible)
+            if visible and not found_visible:
+                first_visible_tab = tidx
+                found_visible = True
+        cur_tab = self.aud_subtabs.currentIndex()
+        if 0 <= cur_tab < len(AUDIO_ENGINE_ORDER) and AUDIO_ENGINE_ORDER[cur_tab] not in aud_ids:
+            self.aud_subtabs.setCurrentIndex(first_visible_tab)
+        is_dual = node_key == "kaggle"
+        self.btn_indextts.setText("🎯 IndexTTS-2 一键克隆合成（双卡自动放 GPU1）" if is_dual else "🎯 IndexTTS-2 一键克隆合成")
+        self.btn_cosyvoice.setText("🗣️ CosyVoice 2 一键合成（双卡自动放 GPU1）" if is_dual else "🗣️ CosyVoice 2 一键合成")
+        self.aud_node_hint_lbl.setText(caps["aud_hint"])
 
     def _node_display_name(self, node_key: Optional[str] = None) -> str:
         k = node_key or self.active_node
@@ -1255,6 +1467,7 @@ class EasyColabT4Desktop(QMainWindow):
         new_node = self.node_combo.currentData() or "colab"
         self.active_node = new_node
         self.node_stack.setCurrentIndex(idx)
+        self._apply_node_capabilities(new_node)
         self.url_input.setText(self.node_urls.get(new_node, ""))
         self.client = None
         self.gradio_url = ""
@@ -2294,7 +2507,7 @@ class EasyColabT4Desktop(QMainWindow):
         self.log(f"🎨 开始生图：{self.img_model.currentText()} ...")
 
         args = (
-            self.img_model.currentText(),
+            self.img_model.currentData() or self.img_model.currentText(),
             prompt,
             self.img_neg.text().strip(),
             self.img_ratio.currentText(),
@@ -2348,7 +2561,11 @@ class EasyColabT4Desktop(QMainWindow):
         if not self.last_img_path or not self.last_img_path.exists():
             QMessageBox.information(self, "提示", "请先生成一张图片！")
             return
-        self.vid_model.setCurrentIndex(2)
+        i2v_idx = self.vid_model.findData(VIDEO_MODEL_SPECS["ltx_i2v"]["api_key"])
+        if i2v_idx < 0:
+            QMessageBox.warning(self, "当前节点不支持", "当前所选算力节点未开启图生视频 (I2V)。")
+            return
+        self.vid_model.setCurrentIndex(i2v_idx)
         self.vid_init_path.setText(str(self.last_img_path))
         self.tabs.setCurrentIndex(1)
         self.log(f"➡️ 已将图片 {self.last_img_path.name} 填入图生视频首帧")
@@ -2363,17 +2580,18 @@ class EasyColabT4Desktop(QMainWindow):
             return
         from gradio_client import handle_file
 
+        is_i2v = (self.vid_model.currentData() or self.vid_model.currentText()) == VIDEO_MODEL_SPECS["ltx_i2v"]["api_key"]
         init_path = self.vid_init_path.text().strip()
-        init_arg = handle_file(init_path) if (self.vid_model.currentIndex() == 2 and init_path and os.path.isfile(init_path)) else None
-        if self.vid_model.currentIndex() == 2 and init_arg is None:
+        init_arg = handle_file(init_path) if (is_i2v and init_path and os.path.isfile(init_path)) else None
+        if is_i2v and init_arg is None:
             QMessageBox.warning(self, "提示", "图生视频 (I2V) 模式请先选择首帧图片！")
             return
 
         self.btn_gen_vid.setEnabled(False)
-        self.log(f"🎬 开始生成视频：{self.vid_model.currentText()}（T4 上约需 1~4 分钟）...")
+        self.log(f"🎬 开始生成视频：{self.vid_model.currentText()}（{self._node_display_name()} 约需 1~4 分钟）...")
 
         args = (
-            self.vid_model.currentText(),
+            self.vid_model.currentData() or self.vid_model.currentText(),
             prompt,
             self.vid_neg.text().strip(),
             init_arg,

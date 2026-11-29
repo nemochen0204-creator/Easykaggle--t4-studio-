@@ -44,9 +44,12 @@ flowchart LR
 
 ## ✨ 核心亮点
 
-- **🔀 三算力节点一键切换**：
-  - **Kaggle Notebook（免费双卡 T4×2）**：`2 × 14.6GB` 显存 + `~31.3GB` 内存 + 每周 `30` 小时免费额度，桌面端实时显示精确剩余 GPU 时长。
-  - **Google Colab（免费单卡 T4）**：`15GB` 显存 + `12.7GB` 内存，针对 Colab 12.7GB 内存 OOM 做了显存直载与卸载防爆优化，内置 **Google 多账号本地归档与一键秒切**。
+- **🔀 五算力节点一键切换 + 能力智能匹配**：
+  - 切换节点时，桌面端会**自动隐藏该节点因内存、ROCm/Py3.12 依赖或鉴权限制无法稳定拉起的项目**，并动态切换真实精度提示（如 ROCm 满血 BF16 vs T4 4-bit）。
+  - **魔搭 ModelScope（AMD 192G / NV 24G）**：`192GB` 显存 + `200GB` 内存，直接满血 BF16 常驻，配合 `hf-mirror` 与 `cloudflared` 隧道。
+  - **AMD Radeon Cloud（1 GPU · 16核 55GB · ROCm 7.2）**：自动走原生 BF16 + 55G 内存 offload 防 OOM，自动隐藏门控与不兼容语音克隆仓库。
+  - **Kaggle Notebook（免费双卡 T4×2）**：`2 × 14.6GB` 显存 + `~31.3GB` 内存 + 每周 `30` 小时免费额度，全部 7 生图 + 3 视频 + 5 语音全量开启。
+  - **Google Colab（免费单卡 T4）**：`15GB` 显存 + `12.7GB` 内存，自动隐藏会爆 12.7G 内存的 `Kolors` 与不兼容的 `CosyVoice 2`。
   - **自定义算力节点**：支持填入任意自建或第三方运行 `easycolab_t4_app.py` 的 Gradio GPU 地址。
 - **🚀 Kaggle 交互热池极速唤醒（避开批处理长队列）**：
   - 实测 Kaggle 免费批处理 GPU 队列常长期 `QUEUED`，而交互热池约 **25 秒**即可分配双卡 T4×2。
