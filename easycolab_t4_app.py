@@ -479,13 +479,20 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
         from diffusers import ZImagePipeline
 
         if _use_full_bf16():
-            # AMD ROCm 或 >=48GB 大显存：直接加载官方满血 BF16 原版，跳过 SDNQ 量化与 CPU offload
+            # AMD ROCm 或 >=48GB 大显存：直接加载官方满血 BF16 原版，跳过 SDNQ 量化
             full_repo = "Tongyi-MAI/Z-Image-Turbo"
             _log_line(f"🚀 大显存/ROCm 模式：加载满血原版 {full_repo} (BF16)")
             pipe = ZImagePipeline.from_pretrained(
                 full_repo, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True, force_download=force_download
             )
-            pipe.to("cuda")
+            try:
+                pipe.to("cuda")
+            except torch.cuda.OutOfMemoryError:
+                gc.collect()
+                torch.cuda.empty_cache()
+                if hasattr(pipe, "vae") and pipe.vae is not None and hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
+                pipe.enable_model_cpu_offload()
             return pipe
 
         from sdnq import SDNQConfig  # noqa: F401 - register SDNQ into diffusers/transformers
@@ -522,7 +529,14 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
                         "或直接切换使用免鉴权的「FLUX.1-schnell」！"
                     ) from e
                 raise
-            pipe.to("cuda")
+            if _is_high_vram():
+                pipe.to("cuda")
+            else:
+                # 24GB~32GB AMD ROCm 卡（如 Radeon AI PRO R9700 32GB + 55GB 内存）：满血 BF16 配合 CPU offload 防峰值 OOM
+                _log_line(f"ℹ️ ROCm 显存 {_gpu_total_vram_gb():.1f}GB < 48GB，满血 BF16 自动启用 model_cpu_offload 防爆显存")
+                if hasattr(pipe, "vae") and pipe.vae is not None and hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
+                pipe.enable_model_cpu_offload()
             return pipe
 
         from diffusers import FluxTransformer2DModel, BitsAndBytesConfig as DiffusersBnBConfig
@@ -865,7 +879,7 @@ def _load_video_pipeline_inner(model_label: str, force_download: bool = False):
     repo = cfg["repo"]
 
     if _use_full_bf16():
-        _log_line(f"🚀 大显存/ROCm 模式：视频模型 {repo} 直接加载满血 BF16 常驻显存")
+        _log_line(f"🚀 大显存/ROCm 模式：视频模型 {repo} 加载满血 BF16 (显存 {_gpu_total_vram_gb():.1f}GB)")
         if key == "vid_wan21_1_3b":
             from diffusers import AutoencoderKLWan, WanPipeline
 
@@ -875,7 +889,12 @@ def _load_video_pipeline_inner(model_label: str, force_download: bool = False):
             pipe = WanPipeline.from_pretrained(
                 repo, vae=vae, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True, force_download=force_download
             )
-            pipe.to("cuda")
+            if _is_high_vram():
+                pipe.to("cuda")
+            else:
+                if hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
+                pipe.enable_model_cpu_offload()
             return pipe
 
         from diffusers import LTXPipeline, LTXImageToVideoPipeline
@@ -884,7 +903,12 @@ def _load_video_pipeline_inner(model_label: str, force_download: bool = False):
         pipe = pipe_cls.from_pretrained(
             repo, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True, force_download=force_download
         )
-        pipe.to("cuda")
+        if _is_high_vram():
+            pipe.to("cuda")
+        else:
+            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
+            pipe.enable_model_cpu_offload()
         return pipe
 
     from transformers import BitsAndBytesConfig

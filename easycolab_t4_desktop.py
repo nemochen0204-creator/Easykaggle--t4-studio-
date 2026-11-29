@@ -95,6 +95,7 @@ KAGGLE_NOTEBOOK_IPYNB = _resolve_asset("EasyColab_Kaggle_T4x2.ipynb")
 MODELSCOPE_NOTEBOOK_IPYNB = _resolve_asset("EasyColab_ModelScope_AMD192G.ipynb")
 DEFAULT_KAGGLE_NB_URL = "https://www.kaggle.com/code"
 DEFAULT_MODELSCOPE_URL = "https://www.modelscope.cn/my/mynotebook"
+DEFAULT_AMD_RADEON_URL = "https://developer.amd.com.cn/radeon/"
 
 LOCAL_OUT_ROOT = Path(os.path.expanduser("~")) / "Videos" / "EasyColab_T4"
 LOCAL_IMG_DIR = LOCAL_OUT_ROOT / "images"
@@ -336,13 +337,13 @@ QTabBar::tab:selected {
 class EasyColabT4Desktop(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("EasyKaggle-T4 Studio · Colab T4 / Kaggle T4×2 / 魔搭 AMD 192G 多模态桌面工作台")
+        self.setWindowTitle("EasyKaggle-T4 Studio · Colab / Kaggle / 魔搭 / AMD Radeon Cloud 桌面工作台")
         self.resize(1380, 860)
         self.setStyleSheet(DARK_QSS)
 
         self.gradio_url: str = ""
         self.active_node: str = "colab"
-        self.node_urls: dict = {"colab": "", "kaggle": "", "modelscope": "", "custom": ""}
+        self.node_urls: dict = {"colab": "", "kaggle": "", "modelscope": "", "amd_radeon": "", "custom": ""}
         self.kaggle_nb_url: str = ""
         self.client: Any = None
         self.active_workers: List[QThread] = []
@@ -388,7 +389,7 @@ class EasyColabT4Desktop(QMainWindow):
 
         title_lbl = QLabel("⚡ EasyKaggle-T4 Studio")
         title_lbl.setFont(QFont("Microsoft YaHei UI", 14, QFont.Bold))
-        sub_lbl = QLabel("Colab T4 · Kaggle T4×2 · 魔搭 AMD 192G")
+        sub_lbl = QLabel("Colab · Kaggle · 魔搭 · AMD Radeon Cloud")
         sub_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
         left_lay.addWidget(title_lbl)
         left_lay.addWidget(sub_lbl)
@@ -403,6 +404,7 @@ class EasyColabT4Desktop(QMainWindow):
         self.node_combo.addItem("Google Colab (免费 T4 · 15GB)", "colab")
         self.node_combo.addItem("Kaggle Notebook (双卡 T4×2 · 30GB)", "kaggle")
         self.node_combo.addItem("魔搭 ModelScope (AMD 192G / NV 24G)", "modelscope")
+        self.node_combo.addItem("AMD Radeon Cloud (1 GPU · 16核 55GB · ROCm 7.2)", "amd_radeon")
         self.node_combo.addItem("自定义算力节点 (其他云 / 本地)", "custom")
         node_row.addWidget(self.node_combo, stretch=1)
         auth_lay.addLayout(node_row)
@@ -511,7 +513,40 @@ class EasyColabT4Desktop(QMainWindow):
         ms_lay.addWidget(self.ms_status_lbl)
         self.node_stack.addWidget(ms_page)
 
-        # Page 3: 自定义节点
+        # Page 3: AMD Radeon Cloud (1 GPU · 16核 55GB · ROCm 7.2)
+        amd_page = QWidget()
+        amd_lay = QVBoxLayout(amd_page)
+        amd_lay.setContentsMargins(0, 4, 0, 0)
+        amd_info = QLabel(
+            "🔴 AMD Radeon Cloud · 1 GPU · 16核 55GB 内存 · ROCm 7.2\n"
+            "自动满血 BF16（运行时按显存智能防 OOM）+ 国内镜像 + 隧道自动回传"
+        )
+        amd_info.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        amd_info.setWordWrap(True)
+        amd_lay.addWidget(amd_info)
+
+        self.btn_amd_copy_and_listen = QPushButton("🚀 复制一键启动 Cell（自动监听直连）")
+        self.btn_amd_copy_and_listen.setObjectName("PrimaryBtn")
+        self.btn_amd_copy_and_listen.setMinimumHeight(36)
+        amd_lay.addWidget(self.btn_amd_copy_and_listen)
+
+        amd_web_row = QHBoxLayout()
+        self.btn_open_amd_web = QPushButton("🌐 Radeon Cloud")
+        self.btn_locate_amd_ipynb = QPushButton("📄 ROCm 专版")
+        amd_web_row.addWidget(self.btn_open_amd_web)
+        amd_web_row.addWidget(self.btn_locate_amd_ipynb)
+        amd_lay.addLayout(amd_web_row)
+
+        self.btn_amd_copy_sh = QPushButton("💻 复制 Terminal 终端启动命令")
+        amd_lay.addWidget(self.btn_amd_copy_sh)
+
+        self.amd_status_lbl = QLabel("💡 在 Radeon Cloud 启动 Notebook → 粘贴运行即可自动回传链接")
+        self.amd_status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.amd_status_lbl.setWordWrap(True)
+        amd_lay.addWidget(self.amd_status_lbl)
+        self.node_stack.addWidget(amd_page)
+
+        # Page 4: 自定义节点
         custom_page = QWidget()
         custom_lay = QVBoxLayout(custom_page)
         custom_lay.setContentsMargins(0, 4, 0, 0)
@@ -643,6 +678,12 @@ class EasyColabT4Desktop(QMainWindow):
             lambda: subprocess.Popen(["explorer", "/select,", str(MODELSCOPE_NOTEBOOK_IPYNB)])
         )
         self.btn_ms_copy_sh.clicked.connect(self.copy_modelscope_terminal_cmd)
+        self.btn_amd_copy_and_listen.clicked.connect(self.copy_amd_radeon_launcher_cell_and_listen)
+        self.btn_open_amd_web.clicked.connect(lambda: open_path_in_os(DEFAULT_AMD_RADEON_URL))
+        self.btn_locate_amd_ipynb.clicked.connect(
+            lambda: subprocess.Popen(["explorer", "/select,", str(MODELSCOPE_NOTEBOOK_IPYNB)])
+        )
+        self.btn_amd_copy_sh.clicked.connect(self.copy_amd_radeon_terminal_cmd)
         self.btn_locate_server_py.clicked.connect(
             lambda: subprocess.Popen(["explorer", "/select,", str(SERVER_PY)])
         )
@@ -1202,6 +1243,8 @@ class EasyColabT4Desktop(QMainWindow):
             return "Kaggle 双卡 T4×2"
         if k == "modelscope":
             return "魔搭 ModelScope (AMD 192G / NV 24G)"
+        if k == "amd_radeon":
+            return "AMD Radeon Cloud (1 GPU · 16核 55GB · ROCm 7.2)"
         if k == "custom":
             return "自定义算力节点"
         return "Colab 免费 T4"
@@ -1433,11 +1476,14 @@ class EasyColabT4Desktop(QMainWindow):
         ]
         return "\n".join(lines) + "\n"
 
-    def _start_modelscope_beacon_listener(self, beacon_url: str, ppng_ch: str):
+    def _start_modelscope_beacon_listener(self, beacon_url: str, ppng_ch: str, target_node: str = "modelscope"):
         self._ms_listen_token += 1
         my_tok = self._ms_listen_token
-        self.ms_status_lbl.setText("📡 正在监听魔搭回传公网链接（运行后自动直连）...")
-        self.ms_status_lbl.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        is_amd = target_node == "amd_radeon"
+        status_lbl = self.amd_status_lbl if is_amd else self.ms_status_lbl
+        plat_name = "AMD Radeon Cloud" if is_amd else "魔搭"
+        status_lbl.setText(f"📡 正在监听{plat_name}回传公网链接（运行后自动直连）...")
+        status_lbl.setStyleSheet("color: #38bdf8; font-size: 12px;")
 
         def _poll():
             import threading as _th
@@ -1482,19 +1528,24 @@ class EasyColabT4Desktop(QMainWindow):
                 return
             u = (res.get("url") or "").strip()
             if u.startswith("http"):
-                self.ms_status_lbl.setText(f"🟢 已自动捕获魔搭公网链接：{u}")
-                self.ms_status_lbl.setStyleSheet("color: #22c55e; font-size: 12px;")
-                self.url_input.setText(u)
-                self._save_settings()
-                self.log(f"🎉 已自动收到魔搭 ModelScope 链接并开始直连：{u}")
-                self.connect_gradio()
+                status_lbl.setText(f"🟢 已自动捕获{plat_name}公网链接：{u}")
+                status_lbl.setStyleSheet("color: #22c55e; font-size: 12px;")
+                self.node_urls[target_node] = u
+                if self.active_node == target_node:
+                    self.url_input.setText(u)
+                    self._save_settings()
+                    self.log(f"🎉 已自动收到 {plat_name} 链接并开始直连：{u}")
+                    self.connect_gradio()
+                else:
+                    self._save_settings()
+                    self.log(f"🎉 已自动收到 {plat_name} 链接（已保存至该节点）：{u}")
             else:
-                self.ms_status_lbl.setText("ℹ️ 监听超时，可直接把终端打印的公网链接贴到下方连接")
-                self.ms_status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+                status_lbl.setText("ℹ️ 监听超时，可直接把终端打印的公网链接贴到下方连接")
+                status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
 
         w = CallableWorker(_poll)
         w.succeeded.connect(_done)
-        w.failed.connect(lambda e: self.log(f"⚠️ 魔搭回传监听异常：{e}"))
+        w.failed.connect(lambda e: self.log(f"⚠️ {plat_name}回传监听异常：{e}"))
         self._launch_worker(w)
 
     def copy_modelscope_launcher_cell_and_listen(self):
@@ -1503,7 +1554,7 @@ class EasyColabT4Desktop(QMainWindow):
             code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
             QApplication.clipboard().setText(code)
             self.log("📋 已复制魔搭 AMD 192G / NV 24G 一键启动 Cell 到剪贴板，并已开启自动回传监听。")
-            self._start_modelscope_beacon_listener(beacon_url, ppng_ch)
+            self._start_modelscope_beacon_listener(beacon_url, ppng_ch, target_node="modelscope")
             QMessageBox.information(
                 self,
                 "已复制魔搭一键启动代码（自动监听中）",
@@ -1524,12 +1575,50 @@ class EasyColabT4Desktop(QMainWindow):
             sh_cmd = f"python3 -c \"import base64; exec(base64.b64decode('{b64_cmd}').decode('utf-8'))\""
             QApplication.clipboard().setText(sh_cmd)
             self.log("💻 已复制魔搭 Terminal 一行启动命令到剪贴板，并已开启自动回传监听。")
-            self._start_modelscope_beacon_listener(beacon_url, ppng_ch)
+            self._start_modelscope_beacon_listener(beacon_url, ppng_ch, target_node="modelscope")
             QMessageBox.information(
                 self,
                 "已复制 Terminal 一行命令（自动监听中）",
                 "已将魔搭 Terminal 一行启动命令复制到剪贴板！\n\n"
                 "在魔搭实例里打开 Terminal（终端），直接粘贴回车即可运行；\n"
+                "启动完成后本地桌面端会自动捕获公网链接并连接。",
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "生成终端命令失败", str(e))
+
+    def copy_amd_radeon_launcher_cell_and_listen(self):
+        try:
+            beacon_url, ppng_ch = self._create_relay_beacon()
+            code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
+            QApplication.clipboard().setText(code)
+            self.log("📋 已复制 AMD Radeon Cloud (ROCm 7.2) 一键启动 Cell 到剪贴板，并已开启自动回传监听。")
+            self._start_modelscope_beacon_listener(beacon_url, ppng_ch, target_node="amd_radeon")
+            QMessageBox.information(
+                self,
+                "已复制 AMD Radeon Cloud 一键启动代码（自动监听中）",
+                "已把 AMD Radeon Cloud (1 GPU · 16核 55GB · ROCm 7.2) 一键启动代码复制到剪贴板，且本地桌面端已开始自动监听回传！\n\n"
+                "3 步即可直连：\n"
+                "1. 点击上方「🌐 Radeon Cloud」→ 选择 Notebook（1 GPU · 16核 55GB · Base ROCm 7.2）并启动实例。\n"
+                "2. 进入 JupyterLab 新建一个 Python Notebook，粘贴（Ctrl+V）并运行（已自动跳过 bitsandbytes 并启用国内 hf-mirror）。\n"
+                "3. 服务拉起后（约 1~2 分钟），本地桌面端会自动捕获 trycloudflare.com / gradio.live 链接并直连！",
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "生成 AMD Radeon Cloud 启动代码失败", str(e))
+
+    def copy_amd_radeon_terminal_cmd(self):
+        try:
+            beacon_url, ppng_ch = self._create_relay_beacon()
+            code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
+            b64_cmd = base64.b64encode(code.encode("utf-8")).decode("ascii")
+            sh_cmd = f"python3 -c \"import base64; exec(base64.b64decode('{b64_cmd}').decode('utf-8'))\""
+            QApplication.clipboard().setText(sh_cmd)
+            self.log("💻 已复制 AMD Radeon Cloud Terminal 一行启动命令到剪贴板，并已开启自动回传监听。")
+            self._start_modelscope_beacon_listener(beacon_url, ppng_ch, target_node="amd_radeon")
+            QMessageBox.information(
+                self,
+                "已复制 Terminal 一行命令（自动监听中）",
+                "已将 AMD Radeon Cloud Terminal 一行启动命令复制到剪贴板！\n\n"
+                "在 Radeon Cloud JupyterLab 里打开 Terminal（终端），直接粘贴回车即可运行；\n"
                 "启动完成后本地桌面端会自动捕获公网链接并连接。",
             )
         except Exception as e:
@@ -1729,7 +1818,7 @@ class EasyColabT4Desktop(QMainWindow):
                 data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
                 saved_urls = data.get("node_urls")
                 if isinstance(saved_urls, dict):
-                    for k in ("colab", "kaggle", "modelscope", "custom"):
+                    for k in ("colab", "kaggle", "modelscope", "amd_radeon", "custom"):
                         v = (saved_urls.get(k) or "").strip()
                         if v:
                             self.node_urls[k] = v
@@ -1743,7 +1832,7 @@ class EasyColabT4Desktop(QMainWindow):
                     self.kaggle_nb_input.setText(k_nb)
 
                 active = (data.get("active_node") or "colab").strip()
-                if active not in ("colab", "kaggle", "modelscope", "custom"):
+                if active not in ("colab", "kaggle", "modelscope", "amd_radeon", "custom"):
                     active = "colab"
                 self.active_node = active
 
@@ -2061,9 +2150,12 @@ class EasyColabT4Desktop(QMainWindow):
                     self.open_kaggle_web()
             return
 
-        if self.active_node == "modelscope":
+        if self.active_node in ("modelscope", "amd_radeon"):
+            is_amd = self.active_node == "amd_radeon"
+            plat_name = "AMD Radeon Cloud" if is_amd else "魔搭"
+            plat_url = DEFAULT_AMD_RADEON_URL if is_amd else DEFAULT_MODELSCOPE_URL
             if self.client is not None:
-                msg_prefix = "⏰ 已因闲置达到设定时间，正在自动关闭魔搭远端服务以节省额度..." if auto_triggered else "🛑 正在下发魔搭远端关机指令..."
+                msg_prefix = f"⏰ 已因闲置达到设定时间，正在自动关闭{plat_name}远端服务以节省额度..." if auto_triggered else f"🛑 正在下发{plat_name}远端关机指令..."
                 self.log(msg_prefix)
                 cli = self.client
 
@@ -2072,15 +2164,15 @@ class EasyColabT4Desktop(QMainWindow):
 
                 def _ms_done(res):
                     self.client = None
-                    self.conn_state_lbl.setText("⚪ 已停止魔搭服务（请同步在魔搭网页点「停止」实例）")
+                    self.conn_state_lbl.setText(f"⚪ 已停止{plat_name}服务（请同步在网页端停止实例）")
                     self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
                     self.log(f"✅ {res}")
 
                 def _ms_err(e):
                     self.client = None
-                    self.conn_state_lbl.setText("⚪ 已断开魔搭连接（请在魔搭网页停止实例）")
+                    self.conn_state_lbl.setText(f"⚪ 已断开{plat_name}连接（请在网页端停止实例）")
                     self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
-                    self.log(f"⚠️ 魔搭远端关机反馈: {e}")
+                    self.log(f"⚠️ {plat_name}远端关机反馈: {e}")
 
                 w = CallableWorker(_ms_shutdown)
                 w.succeeded.connect(_ms_done)
@@ -2088,17 +2180,17 @@ class EasyColabT4Desktop(QMainWindow):
                 self._launch_worker(w)
                 return
 
-            self.conn_state_lbl.setText("⚪ 已断开魔搭连接（请在魔搭网页点「停止」实例）")
+            self.conn_state_lbl.setText(f"⚪ 已断开{plat_name}连接（请在网页端停止实例）")
             self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
             if not auto_triggered:
                 ans = QMessageBox.question(
                     self,
-                    "停止魔搭实例提示",
-                    "请记得回到魔搭「我的 Notebook」页面点击「停止」以彻底释放 AMD 192G / NV 24G 免费时长。\n是否现在打开魔搭控制台？",
+                    f"停止{plat_name}实例提示",
+                    f"请记得回到 {plat_name} 网页控制台停止实例以彻底释放算力额度。\n是否现在打开 {plat_name} 控制台？",
                     QMessageBox.Yes | QMessageBox.No,
                 )
                 if ans == QMessageBox.Yes:
-                    open_path_in_os(DEFAULT_MODELSCOPE_URL)
+                    open_path_in_os(plat_url)
             return
 
         if self.active_node == "custom":
