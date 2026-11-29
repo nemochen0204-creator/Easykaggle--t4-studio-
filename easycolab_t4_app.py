@@ -40,10 +40,13 @@ IS_MODELSCOPE = (
     or bool(os.environ.get("MODELSCOPE_ENVIRONMENT"))
     or bool(os.environ.get("DSW_INSTANCE_ID"))
 )
+IS_RADEON_CLOUD = (not IS_MODELSCOPE) and os.path.isdir("/workspace") and (
+    os.path.exists("/var/run/secrets/frp-self-service/install") or bool(os.environ.get("FRP_BROKER_URL"))
+)
 IS_ROCM = bool(getattr(torch.version, "hip", None))
 # Google Drive FUSE 不支持 hf_transfer 多线程随机写入，容易写出损坏的 safetensors (header too large)
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0" if USE_DRIVE else os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "1")
-if IS_MODELSCOPE or IS_ROCM:
+if IS_MODELSCOPE or IS_RADEON_CLOUD or IS_ROCM:
     os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 if not IS_ROCM:
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -56,7 +59,11 @@ BASE_DIR = (
     else (
         "/kaggle/working/EasyColab_T4"
         if IS_KAGGLE
-        else ("/mnt/workspace/EasyColab_T4" if IS_MODELSCOPE else os.path.abspath("./EasyColab_T4_Data"))
+        else (
+            "/mnt/workspace/EasyColab_T4"
+            if IS_MODELSCOPE
+            else ("/workspace/EasyColab_T4" if IS_RADEON_CLOUD else os.path.abspath("./EasyColab_T4_Data"))
+        )
     )
 )
 GPT_SOVITS_DIR = os.path.join(BASE_DIR, "GPT-SoVITS")
@@ -80,7 +87,11 @@ LOG_FILE = (
     else (
         "/kaggle/working/app.log"
         if IS_KAGGLE
-        else ("/mnt/workspace/app.log" if IS_MODELSCOPE else os.path.join(BASE_DIR, "app.log"))
+        else (
+            "/mnt/workspace/app.log"
+            if IS_MODELSCOPE
+            else ("/workspace/app.log" if IS_RADEON_CLOUD else os.path.join(BASE_DIR, "app.log"))
+        )
     )
 )
 try:
@@ -180,7 +191,11 @@ def get_system_status_md() -> str:
             else (
                 "魔搭持久工作区 (/mnt/workspace · 桌面端自动回传本地)"
                 if IS_MODELSCOPE
-                else "本地临时目录（重开实例会清空）"
+                else (
+                    "Radeon Cloud 工作区 (/workspace · W7900D rc-tunnel)"
+                    if IS_RADEON_CLOUD
+                    else "本地临时目录（重开实例会清空）"
+                )
             )
         )
     )

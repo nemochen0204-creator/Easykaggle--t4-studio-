@@ -47,7 +47,7 @@ flowchart LR
 - **🔀 五算力节点一键切换 + 能力智能匹配**：
   - 切换节点时，桌面端会**自动隐藏该节点因内存、ROCm/Py3.12 依赖或鉴权限制无法稳定拉起的项目**，并动态切换真实精度提示（如 ROCm 满血 BF16 vs T4 4-bit）。
   - **魔搭 ModelScope（AMD 192G / NV 24G）**：`192GB` 显存 + `200GB` 内存，直接满血 BF16 常驻，配合 `hf-mirror` 与 `cloudflared` 隧道。
-  - **AMD Radeon Cloud（1 GPU · 16核 55GB · ROCm 7.2）**：自动走原生 BF16 + 55G 内存 offload 防 OOM，自动隐藏门控与不兼容语音克隆仓库。
+  - **AMD Radeon Cloud（1 GPU · W7900D 48G · 55GB 内存 · ROCm 7.2）**：自动调用平台官方 `rc-tunnel` 暴露 `https://rc-xxxx.radeon.firstdg.ai` 直连（绕开出网白名单限制），全系满血 BF16 常驻，自动隐藏门控与不兼容语音克隆仓库。
   - **Kaggle Notebook（免费双卡 T4×2）**：`2 × 14.6GB` 显存 + `~31.3GB` 内存 + 每周 `30` 小时免费额度，全部 7 生图 + 3 视频 + 5 语音全量开启。
   - **Google Colab（免费单卡 T4）**：`15GB` 显存 + `12.7GB` 内存，自动隐藏会爆 12.7G 内存的 `Kolors` 与不兼容的 `CosyVoice 2`。
   - **自定义算力节点**：支持填入任意自建或第三方运行 `easycolab_t4_app.py` 的 Gradio GPU 地址。
@@ -67,10 +67,10 @@ flowchart LR
 
 | 对比项 | 魔搭 ModelScope (AMD 192G) | AMD Radeon Cloud (ROCm 7.2) | Kaggle Notebook (双卡 T4×2) | Google Colab (单卡 T4) |
 | :--- | :--- | :--- | :--- | :--- |
-| **GPU 显存** | **AMD 192 GB (ROCm)** / NV 24 GB | **1 × AMD Radeon GPU (ROCm 7.2)** | `2 × Tesla T4`（约 **29.2 GB**） | `1 × Tesla T4`（约 **15 GB**） |
+| **GPU 显存** | **AMD 192 GB (ROCm)** / NV 24 GB | **Radeon PRO W7900D 48 GB (ROCm 7.2)** | `2 × Tesla T4`（约 **29.2 GB**） | `1 × Tesla T4`（约 **15 GB**） |
 | **系统内存 (RAM)** | **200 GB** | **55 GB**（16 核 CPU） | **~31.3 GB** | **~12.7 GB** |
-| **推理精度策略** | **满血原版 BF16 全常驻** | **满血 BF16**（运行时按显存自动 offload 防 OOM / ≥48G 常驻） | SDXL FP16 + FLUX/视频 4-bit | SDXL CUDA 直载 + FLUX/视频 4-bit |
-| **额度与网络** | 免费 100h + `hf-mirror` + `cloudflared` | 开发者云免费额度 + `hf-mirror` + `cloudflared` | 每周 30h + `gradio.live` | 动态限额 + `gradio.live` |
+| **推理精度策略** | **满血原版 BF16 全常驻** | **满血 BF16 全常驻**（W7900D 48G ≥ 46G 阈值免 offload） | SDXL FP16 + FLUX/视频 4-bit | SDXL CUDA 直载 + FLUX/视频 4-bit |
+| **额度与网络** | 免费 100h + `hf-mirror` + `cloudflared` | 开发者云积分 + `hf-mirror` + 官方 **`rc-tunnel`** | 每周 30h + `gradio.live` | 动态限额 + `gradio.live` |
 
 ---
 
