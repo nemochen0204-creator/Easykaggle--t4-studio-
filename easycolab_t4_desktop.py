@@ -261,9 +261,28 @@ def build_bridge_cmd(bridge: str, args: List[str], unbuffered: bool = False) -> 
     return prefix + list(args)
 
 
-def open_path_in_os(path: Path) -> None:
+def open_path_in_os(path: Any) -> None:
+    s = str(path).strip()
+    if not s:
+        return
     try:
-        os.startfile(str(path))  # Windows native open
+        if s.startswith("http://") or s.startswith("https://"):
+            import webbrowser
+
+            if not webbrowser.open(s):
+                os.startfile(s)
+            return
+        norm = os.path.normpath(s)
+        if os.path.isdir(norm):
+            subprocess.Popen(["explorer", norm])
+            return
+        if os.name == "nt":
+            try:
+                os.startfile(norm)
+            except Exception:
+                subprocess.Popen(["cmd", "/c", "start", "", norm], **_SUBPROC_KWARGS)
+        else:
+            os.startfile(norm)
     except Exception:
         pass
 
@@ -835,7 +854,7 @@ class EasyColabT4Desktop(QMainWindow):
             lambda: subprocess.Popen(["explorer", "/select,", str(NOTEBOOK_IPYNB)])
         )
         self.btn_unload_vram.clicked.connect(self.unload_remote_vram)
-        self.btn_open_out_dir.clicked.connect(lambda: open_path_in_os(LOCAL_OUT_ROOT))
+        self.btn_open_out_dir.clicked.connect(self.open_local_out_dir)
         self.btn_stop_colab.clicked.connect(lambda: self.stop_all_colab(auto_triggered=False))
         self.idle_combo.currentIndexChanged.connect(self._on_idle_setting_changed)
 
@@ -1475,6 +1494,14 @@ class EasyColabT4Desktop(QMainWindow):
         self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
         self._save_settings()
         self.log(f"🔀 已切换算力节点：{self._node_display_name(new_node)}")
+
+    def open_local_out_dir(self):
+        try:
+            LOCAL_OUT_ROOT.mkdir(parents=True, exist_ok=True)
+            open_path_in_os(LOCAL_OUT_ROOT)
+            self.log(f"📂 已打开本地成片目录：{LOCAL_OUT_ROOT}")
+        except Exception as e:
+            QMessageBox.warning(self, "打开目录失败", f"目录：{LOCAL_OUT_ROOT}\n错误：{e}")
 
     def open_kaggle_web(self):
         url = (self.kaggle_nb_input.text().strip() or DEFAULT_KAGGLE_NB_URL).strip()
