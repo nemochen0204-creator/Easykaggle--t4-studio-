@@ -43,7 +43,7 @@ IS_MODELSCOPE = (
 IS_ROCM = bool(getattr(torch.version, "hip", None))
 # Google Drive FUSE 不支持 hf_transfer 多线程随机写入，容易写出损坏的 safetensors (header too large)
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0" if USE_DRIVE else os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "1")
-if IS_MODELSCOPE:
+if IS_MODELSCOPE or IS_ROCM:
     os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 if not IS_ROCM:
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -122,8 +122,8 @@ def _gpu_total_vram_gb() -> float:
 
 
 def _is_high_vram() -> bool:
-    """大显存环境（如魔搭 AMD 192G / A100 80G / H100）：可直接满血 BF16 常驻，无需 4-bit 或 CPU offload。"""
-    return _gpu_total_vram_gb() >= 48.0
+    """大显存环境（如魔搭 AMD 192G / Radeon PRO 48G / A100 80G）：可直接满血 BF16 常驻，无需 4-bit 或 CPU offload。"""
+    return _gpu_total_vram_gb() >= 46.0
 
 
 def _use_full_bf16() -> bool:
