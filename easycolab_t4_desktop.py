@@ -1570,20 +1570,18 @@ class EasyColabT4Desktop(QMainWindow):
 
         ppng_ch = "ecms_" + uuid.uuid4().hex
         beacon_url = ""
-        for _ in range(2):
-            try:
-                r = requests.post(
-                    "https://api.restful-api.dev/objects",
-                    json={"name": "easykaggle_modelscope", "data": {"status": "waiting", "url": "", "logs": []}},
-                    timeout=8,
-                )
-                if r.status_code in (200, 201):
-                    oid = (r.json() or {}).get("id")
-                    if oid:
-                        beacon_url = f"https://api.restful-api.dev/objects/{oid}"
-                        break
-            except Exception:
-                time.sleep(0.5)
+        try:
+            r = requests.post(
+                "https://api.restful-api.dev/objects",
+                json={"name": "easykaggle_modelscope", "data": {"status": "waiting", "url": "", "logs": []}},
+                timeout=2.5,
+            )
+            if r.status_code in (200, 201):
+                oid = (r.json() or {}).get("id")
+                if oid:
+                    beacon_url = f"https://api.restful-api.dev/objects/{oid}"
+        except Exception:
+            pass
         return beacon_url, ppng_ch
 
     def _build_modelscope_launcher_cell(self, beacon_url: str = "", ppng_ch: str = "") -> str:
@@ -2704,13 +2702,9 @@ class EasyColabT4Desktop(QMainWindow):
     def _on_img_failed(self, e):
         self.btn_gen_img.setEnabled(True)
         self.log(f"❌ 生图失败：{e}")
-        # 立刻把云端完整日志（含 traceback）拉回来，避免原因再次被吞掉
-        try:
-            if self.client is not None:
-                txt = self.client.predict(200, api_name="/get_recent_log")
-                self.log(f"📥 云端日志：\n{txt}")
-        except Exception as ex:
-            self.log(f"(云端日志拉取失败: {ex})")
+        # 异步拉取云端完整日志（含 traceback），绝不在 Qt 主线程同步阻塞
+        if self.client is not None:
+            self.fetch_remote_log()
 
     def _on_img_done(self, res):
         self.btn_gen_img.setEnabled(True)
