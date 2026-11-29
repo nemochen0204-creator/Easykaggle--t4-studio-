@@ -474,12 +474,23 @@ def _exc_report(e: BaseException) -> str:
     return f"{type(e).__name__}: {e!r}\n{tb}"
 
 
+def _is_corrupt_safetensors_err(e: BaseException) -> bool:
+    """区分损坏的 safetensors 缓存与仓库本身缺少 safetensors 权重。"""
+    msg = str(e).lower()
+    if "could not find" in msg or "no such file" in msg:
+        return False
+    return (
+        ("header too large" in msg)
+        or ("deserializing header" in msg)
+        or ("safetensorserror" in type(e).__name__.lower())
+    )
+
+
 def _load_image_pipeline(model_label: str):
     try:
         return _load_image_pipeline_inner(model_label, force_download=False)
     except Exception as e:
-        msg = str(e).lower()
-        if "header too large" in msg or "deserializing header" in msg or "safetensor" in msg:
+        if _is_corrupt_safetensors_err(e):
             _purge_hf_repo_cache(IMAGE_MODELS[model_label]["repo"])
             return _load_image_pipeline_inner(model_label, force_download=True)
         raise
@@ -627,11 +638,12 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
     from diffusers import StableDiffusionXLPipeline, DPMSolverMultistepScheduler
 
     def _build(use_variant: bool, offload: bool = False):
+        use_st = False if "Juggernaut" in repo else None
         pipe = StableDiffusionXLPipeline.from_pretrained(
             repo,
             torch_dtype=torch.float16,
             variant="fp16" if (use_variant and "RealVisXL" in repo) else None,
-            use_safetensors=True,
+            use_safetensors=use_st,
             low_cpu_mem_usage=True,
             force_download=force_download,
         )
@@ -684,8 +696,7 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
             torch.cuda.empty_cache()
         return _build(use_variant=True, offload=True)
     except Exception as e:
-        msg = str(e).lower()
-        if "header too large" in msg or "deserializing header" in msg or "safetensor" in msg:
+        if _is_corrupt_safetensors_err(e):
             raise
         _log_line(f"⚠️ 加载 {repo} (fp16 variant) 失败，降级重试: {type(e).__name__}: {e}")
         try:
@@ -881,8 +892,7 @@ def _load_video_pipeline(model_label: str):
     try:
         return _load_video_pipeline_inner(model_label, force_download=False)
     except Exception as e:
-        msg = str(e).lower()
-        if "header too large" in msg or "deserializing header" in msg or "safetensor" in msg:
+        if _is_corrupt_safetensors_err(e):
             _purge_hf_repo_cache(VIDEO_MODELS[model_label]["repo"])
             return _load_video_pipeline_inner(model_label, force_download=True)
         raise
