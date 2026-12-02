@@ -24,6 +24,14 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
 if os.name == "nt":
+    if not getattr(sys, "frozen", False):
+        _venv_sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".venv", "Lib", "site-packages")
+        if os.path.isdir(_venv_sp):
+            if _venv_sp not in sys.path:
+                sys.path.insert(0, _venv_sp)
+            _cur_pp = os.environ.get("PYTHONPATH", "")
+            if _venv_sp not in _cur_pp.split(os.pathsep):
+                os.environ["PYTHONPATH"] = (_venv_sp + os.pathsep + _cur_pp) if _cur_pp else _venv_sp
     _dll_dir = os.path.join(sys.base_prefix, "DLLs")
     if os.path.isdir(_dll_dir):
         try:
