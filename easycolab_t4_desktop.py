@@ -261,6 +261,93 @@ def build_bridge_cmd(bridge: str, args: List[str], unbuffered: bool = False) -> 
     return prefix + list(args)
 
 
+def _clean_windows_shell_env() -> dict:
+    """构造剔除 Python/PySide6 DLL 路径污染的纯净 Windows 环境变量，防止子进程 explorer.exe 触发 0xc0000142。"""
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        ku = k.upper()
+        if ku.startswith(("PYTHON", "QT_", "PYSIDE", "VIRTUAL_ENV", "CONDA_")):
+            env.pop(k, None)
+    sysroot = env.get("SystemRoot") or r"C:\Windows"
+    sys32 = os.path.join(sysroot, "System32")
+    raw_path = env.get("PATH") or env.get("Path") or ""
+    clean_parts = [sys32, sysroot]
+    seen = {p.lower() for p in clean_parts}
+    bad_markers = ("pyside6", "shiboken6", ".venv", "site-packages", "\\python3", "\\dlls")
+    for part in raw_path.split(os.pathsep):
+        p = part.strip()
+        if not p:
+            continue
+        pl = p.lower().replace("/", "\\")
+        if any(m in pl for m in bad_markers):
+            continue
+        if pl not in seen:
+            seen.add(pl)
+            clean_parts.append(p)
+    env["PATH"] = os.pathsep.join(clean_parts)
+    env.pop("Path", None)
+    return env
+
+
+def _shell_execute_open(target: str) -> bool:
+    """直接通过 Win32 ShellExecuteW 通知已在运行的桌面 Shell 打开目录/文件，避免拉起受 PATH 污染的新 explorer.exe。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "open", target, None, None, 1)
+        return int(rc) > 32
+    except Exception:
+        return False
+
+
+def select_path_in_os(path: Any) -> None:
+    """在文件管理器中打开所在目录并高亮选中目标文件（优先原生 SHOpenFolderAndSelectItems，失败回退纯净环境 explorer）。"""
+    s = str(path).strip()
+    if not s:
+        return
+    norm = os.path.normpath(os.path.abspath(s))
+    if os.name != "nt":
+        open_path_in_os(norm)
+        return
+    try:
+        import ctypes
+
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        co_res = ole32.CoInitialize(None)
+        try:
+            shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+            shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+            shell32.SHOpenFolderAndSelectItems.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+            ]
+            shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+            shell32.ILFree.argtypes = [ctypes.c_void_p]
+            pidl = shell32.ILCreateFromPathW(norm)
+            if pidl:
+                try:
+                    if shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0) == 0:
+                        return
+                finally:
+                    shell32.ILFree(pidl)
+        finally:
+            if co_res in (0, 1):
+                ole32.CoUninitialize()
+    except Exception:
+        pass
+    try:
+        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+        exp = os.path.join(sysroot, "explorer.exe")
+        subprocess.Popen([exp, f"/select,{norm}"], env=_clean_windows_shell_env(), close_fds=True)
+    except Exception:
+        open_path_in_os(os.path.dirname(norm))
+
+
 def open_path_in_os(path: Any) -> None:
     s = str(path).strip()
     if not s:
@@ -270,17 +357,23 @@ def open_path_in_os(path: Any) -> None:
             import webbrowser
 
             if not webbrowser.open(s):
-                os.startfile(s)
+                _shell_execute_open(s)
             return
-        norm = os.path.normpath(s)
-        if os.path.isdir(norm):
-            subprocess.Popen(["explorer", norm])
-            return
+        norm = os.path.normpath(os.path.abspath(s))
         if os.name == "nt":
+            if _shell_execute_open(norm):
+                return
             try:
                 os.startfile(norm)
+                return
             except Exception:
-                subprocess.Popen(["cmd", "/c", "start", "", norm], **_SUBPROC_KWARGS)
+                pass
+            sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+            exp = os.path.join(sysroot, "explorer.exe")
+            if os.path.isdir(norm):
+                subprocess.Popen([exp, norm], env=_clean_windows_shell_env(), close_fds=True)
+            else:
+                subprocess.Popen(["cmd", "/c", "start", "", norm], env=_clean_windows_shell_env(), **_SUBPROC_KWARGS)
         else:
             os.startfile(norm)
     except Exception:
@@ -835,29 +928,29 @@ class EasyColabT4Desktop(QMainWindow):
         self.btn_cleanup_kaggle.clicked.connect(self.cleanup_kaggle_queued)
         self.btn_copy_kaggle_cell.clicked.connect(self.copy_kaggle_launcher_cell)
         self.btn_locate_kaggle_ipynb.clicked.connect(
-            lambda: subprocess.Popen(["explorer", "/select,", str(KAGGLE_NOTEBOOK_IPYNB)])
+            lambda: select_path_in_os(KAGGLE_NOTEBOOK_IPYNB)
         )
         self.btn_bind_kaggle_json.clicked.connect(self.bind_kaggle_json)
         self.btn_ms_copy_and_listen.clicked.connect(self.copy_modelscope_launcher_cell_and_listen)
         self.btn_open_ms_web.clicked.connect(lambda: open_path_in_os(DEFAULT_MODELSCOPE_URL))
         self.btn_locate_ms_ipynb.clicked.connect(
-            lambda: subprocess.Popen(["explorer", "/select,", str(MODELSCOPE_NOTEBOOK_IPYNB)])
+            lambda: select_path_in_os(MODELSCOPE_NOTEBOOK_IPYNB)
         )
         self.btn_ms_copy_sh.clicked.connect(self.copy_modelscope_terminal_cmd)
         self.btn_amd_copy_and_listen.clicked.connect(self.copy_amd_radeon_launcher_cell_and_listen)
         self.btn_open_amd_web.clicked.connect(lambda: open_path_in_os(DEFAULT_AMD_RADEON_URL))
         self.btn_locate_amd_ipynb.clicked.connect(
-            lambda: subprocess.Popen(["explorer", "/select,", str(MODELSCOPE_NOTEBOOK_IPYNB)])
+            lambda: select_path_in_os(MODELSCOPE_NOTEBOOK_IPYNB)
         )
         self.btn_amd_copy_sh.clicked.connect(self.copy_amd_radeon_terminal_cmd)
         self.btn_locate_server_py.clicked.connect(
-            lambda: subprocess.Popen(["explorer", "/select,", str(SERVER_PY)])
+            lambda: select_path_in_os(SERVER_PY)
         )
         self.btn_connect.clicked.connect(self.connect_gradio)
         self.btn_open_webui.clicked.connect(self.open_webui_browser)
         self.btn_open_colab_web.clicked.connect(lambda: open_path_in_os("https://colab.research.google.com/"))
         self.btn_locate_ipynb.clicked.connect(
-            lambda: subprocess.Popen(["explorer", "/select,", str(NOTEBOOK_IPYNB)])
+            lambda: select_path_in_os(NOTEBOOK_IPYNB)
         )
         self.btn_unload_vram.clicked.connect(self.unload_remote_vram)
         self.btn_open_out_dir.clicked.connect(self.open_local_out_dir)
@@ -1607,7 +1700,12 @@ class EasyColabT4Desktop(QMainWindow):
         try:
             cb = QApplication.clipboard()
             if cb is not None:
+                self._last_seen_clip_text = (cb.text() or "").strip()
                 cb.dataChanged.connect(self._on_clipboard_changed)
+            self._clip_timer = QTimer(self)
+            self._clip_timer.setInterval(1500)
+            self._clip_timer.timeout.connect(self._on_clipboard_changed)
+            self._clip_timer.start()
         except Exception:
             pass
 
@@ -1616,13 +1714,16 @@ class EasyColabT4Desktop(QMainWindow):
             txt = (QApplication.clipboard().text() or "").strip()
         except Exception:
             return
+        if txt == getattr(self, "_last_seen_clip_text", ""):
+            return
+        self._last_seen_clip_text = txt
         if not txt or len(txt) > 300:
             return
         m = re.search(r"https://[a-zA-Z0-9.-]+\.(?:radeon\.firstdg\.ai|trycloudflare\.com|gradio\.live)", txt)
         if not m:
             return
         u = m.group(0).rstrip("/")
-        if u == self._last_clip_url or u == self.gradio_url.rstrip("/"):
+        if u == self._last_clip_url or (self.client is not None and u == self.gradio_url.rstrip("/")):
             return
         self._last_clip_url = u
         if u.endswith(".radeon.firstdg.ai") and self.active_node != "amd_radeon":
