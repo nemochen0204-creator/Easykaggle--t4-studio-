@@ -507,6 +507,9 @@ class EasyColabT4Desktop(QMainWindow):
         self.client: Any = None
         self.active_workers: List[QThread] = []
         self._ms_listen_token: int = 0
+        self.relay_ch: str = ""
+        self.relay_beacon_url: str = ""
+        self._last_clip_url: str = ""
 
         self.last_img_path: Optional[Path] = None
         self.last_vid_path: Optional[Path] = None
@@ -522,6 +525,9 @@ class EasyColabT4Desktop(QMainWindow):
         self._build_ui()
         self._load_settings()
         self._apply_node_capabilities(self.active_node)
+        self._init_clipboard_watcher()
+        if self.active_node in ("modelscope", "amd_radeon") and (self.relay_ch or self.relay_beacon_url):
+            self._start_modelscope_beacon_listener(self.relay_beacon_url, self.relay_ch, target_node=self.active_node)
         self.idle_timer.start()
         self.refresh_auth_status()
         self.refresh_kaggle_status()
@@ -1490,6 +1496,8 @@ class EasyColabT4Desktop(QMainWindow):
         self.url_input.setText(self.node_urls.get(new_node, ""))
         self.client = None
         self.gradio_url = ""
+        if new_node in ("modelscope", "amd_radeon") and (self.relay_ch or self.relay_beacon_url):
+            self._start_modelscope_beacon_listener(self.relay_beacon_url, self.relay_ch, target_node=new_node)
         self.conn_state_lbl.setText(f"⚪ 已切换至 {self._node_display_name(new_node)}（请连接服务端）")
         self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
         self._save_settings()
@@ -1564,25 +1572,68 @@ class EasyColabT4Desktop(QMainWindow):
     # ------------------------------------------------------------------
     # 魔搭 ModelScope (AMD 192G ROCm / NV 24G) 启动与自动回传连接
     # ------------------------------------------------------------------
-    def _create_relay_beacon(self) -> Tuple[str, str]:
+    def _create_relay_beacon(self, reset_url: bool = False) -> Tuple[str, str]:
         import uuid
         import requests
 
-        ppng_ch = "ecms_" + uuid.uuid4().hex
-        beacon_url = ""
+        if not self.relay_ch:
+            self.relay_ch = "ecms_" + uuid.uuid4().hex
+        if not self.relay_beacon_url:
+            try:
+                r = requests.post(
+                    "https://api.restful-api.dev/objects",
+                    json={"name": "easykaggle_modelscope", "data": {"status": "waiting", "url": "", "logs": []}},
+                    timeout=2.5,
+                )
+                if r.status_code in (200, 201):
+                    oid = (r.json() or {}).get("id")
+                    if oid:
+                        self.relay_beacon_url = f"https://api.restful-api.dev/objects/{oid}"
+            except Exception:
+                pass
+        elif reset_url:
+            try:
+                requests.put(
+                    self.relay_beacon_url,
+                    json={"name": "easykaggle_modelscope", "data": {"status": "waiting", "url": "", "logs": []}},
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
+        self._save_settings()
+        return self.relay_beacon_url, self.relay_ch
+
+    def _init_clipboard_watcher(self):
         try:
-            r = requests.post(
-                "https://api.restful-api.dev/objects",
-                json={"name": "easykaggle_modelscope", "data": {"status": "waiting", "url": "", "logs": []}},
-                timeout=2.5,
-            )
-            if r.status_code in (200, 201):
-                oid = (r.json() or {}).get("id")
-                if oid:
-                    beacon_url = f"https://api.restful-api.dev/objects/{oid}"
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.dataChanged.connect(self._on_clipboard_changed)
         except Exception:
             pass
-        return beacon_url, ppng_ch
+
+    def _on_clipboard_changed(self):
+        try:
+            txt = (QApplication.clipboard().text() or "").strip()
+        except Exception:
+            return
+        if not txt or len(txt) > 300:
+            return
+        m = re.search(r"https://[a-zA-Z0-9.-]+\.(?:radeon\.firstdg\.ai|trycloudflare\.com|gradio\.live)", txt)
+        if not m:
+            return
+        u = m.group(0).rstrip("/")
+        if u == self._last_clip_url or u == self.gradio_url.rstrip("/"):
+            return
+        self._last_clip_url = u
+        if u.endswith(".radeon.firstdg.ai") and self.active_node != "amd_radeon":
+            idx = self.node_combo.findData("amd_radeon")
+            if idx >= 0:
+                self.node_combo.setCurrentIndex(idx)
+        self.url_input.setText(u)
+        self.node_urls[self.active_node] = u
+        self._save_settings()
+        self.log(f"📋 已从剪贴板自动捕获公网链接并开始直连：{u}")
+        self.connect_gradio()
 
     def _build_modelscope_launcher_cell(self, beacon_url: str = "", ppng_ch: str = "") -> str:
         app_bytes = SERVER_PY.read_text(encoding="utf-8").encode("utf-8")
@@ -1916,8 +1967,16 @@ class EasyColabT4Desktop(QMainWindow):
                         pass
                 _th.Thread(target=_listen_ppng, daemon=True).start()
 
+            def _is_url_live(cand: str) -> bool:
+                try:
+                    rr = requests.get(cand, timeout=4.5, allow_redirects=True)
+                    return rr.status_code < 400
+                except Exception:
+                    return False
+
             deadline = time.time() + 600
             seen = set()
+            dead_checked = {}
             while time.time() < deadline:
                 if self._ms_listen_token != my_tok:
                     return {"cancelled": True}
@@ -1933,7 +1992,11 @@ class EasyColabT4Desktop(QMainWindow):
                                     seen.add(lg)
                             u = (bdata.get("url") or "").strip()
                             if u.startswith("http"):
-                                return {"url": u}
+                                now_ts = time.time()
+                                if now_ts - dead_checked.get(u, 0.0) >= 15.0:
+                                    if _is_url_live(u):
+                                        return {"url": u}
+                                    dead_checked[u] = now_ts
                     except Exception:
                         pass
                 time.sleep(2.5)
@@ -1966,7 +2029,7 @@ class EasyColabT4Desktop(QMainWindow):
 
     def copy_modelscope_launcher_cell_and_listen(self):
         try:
-            beacon_url, ppng_ch = self._create_relay_beacon()
+            beacon_url, ppng_ch = self._create_relay_beacon(reset_url=True)
             code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
             QApplication.clipboard().setText(code)
             self.log("📋 已复制魔搭 AMD 192G / NV 24G 一键启动 Cell 到剪贴板，并已开启自动回传监听。")
@@ -1985,7 +2048,7 @@ class EasyColabT4Desktop(QMainWindow):
 
     def copy_modelscope_terminal_cmd(self):
         try:
-            beacon_url, ppng_ch = self._create_relay_beacon()
+            beacon_url, ppng_ch = self._create_relay_beacon(reset_url=True)
             code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
             b64_cmd = base64.b64encode(code.encode("utf-8")).decode("ascii")
             sh_cmd = f"python3 -c \"import base64; exec(base64.b64decode('{b64_cmd}').decode('utf-8'))\""
@@ -2004,7 +2067,7 @@ class EasyColabT4Desktop(QMainWindow):
 
     def copy_amd_radeon_launcher_cell_and_listen(self):
         try:
-            beacon_url, ppng_ch = self._create_relay_beacon()
+            beacon_url, ppng_ch = self._create_relay_beacon(reset_url=True)
             code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
             QApplication.clipboard().setText(code)
             self.log("📋 已复制 AMD Radeon Cloud (ROCm 7.2) 一键启动 Cell 到剪贴板，并已开启自动回传监听。")
@@ -2015,15 +2078,15 @@ class EasyColabT4Desktop(QMainWindow):
                 "已把 AMD Radeon Cloud (W7900D 48G · 55G RAM · ROCm 7.2) 一键启动代码复制到剪贴板，且本地桌面端已开始自动监听回传！\n\n"
                 "3 步即可直连：\n"
                 "1. 点击上方「🌐 Radeon Cloud」→ 启动 Notebook 实例并打开 JupyterLab。\n"
-                "2. 新建一个 Python Notebook，粘贴（Ctrl+V）并运行（已内置自动调用官方 `rc-tunnel` 暴露公网地址）。\n"
-                "3. 约 15~60 秒后控制台会输出 `https://rc-xxxx.radeon.firstdg.ai`（若机房代理未放行信标回传，直接复制该地址粘贴到左下角「连接服务」即可）！",
+                "2. 新建或打开 Python Notebook，粘贴（Ctrl+V）并运行（已内置自动调用官方 `rc-tunnel` 暴露公网地址与 `/workspace/ec_venv` 持久环境）。\n"
+                "3. 约 15~60 秒后控制台会输出 `https://rc-xxxx.radeon.firstdg.ai`（若机房代理拦截信标回传，只需在网页选中复制该地址，桌面端即自动捕获并直连，无需手动粘贴点击）！",
             )
         except Exception as e:
             QMessageBox.warning(self, "生成 AMD Radeon Cloud 启动代码失败", str(e))
 
     def copy_amd_radeon_terminal_cmd(self):
         try:
-            beacon_url, ppng_ch = self._create_relay_beacon()
+            beacon_url, ppng_ch = self._create_relay_beacon(reset_url=True)
             code = self._build_modelscope_launcher_cell(beacon_url=beacon_url, ppng_ch=ppng_ch)
             b64_cmd = base64.b64encode(code.encode("utf-8")).decode("ascii")
             sh_cmd = f"python3 -c \"import base64; exec(base64.b64decode('{b64_cmd}').decode('utf-8'))\""
@@ -2268,6 +2331,9 @@ class EasyColabT4Desktop(QMainWindow):
                     idx = self.idle_combo.findData(int(idle_min))
                     if idx >= 0:
                         self.idle_combo.setCurrentIndex(idx)
+
+                self.relay_ch = (data.get("relay_ch") or "").strip()
+                self.relay_beacon_url = (data.get("relay_beacon_url") or "").strip()
             except Exception:
                 pass
 
@@ -2284,6 +2350,8 @@ class EasyColabT4Desktop(QMainWindow):
                         "kaggle_nb_url": k_nb,
                         "gradio_url": self.node_urls.get(self.active_node, ""),
                         "idle_minutes": int(self.idle_combo.currentData() or 0),
+                        "relay_ch": self.relay_ch,
+                        "relay_beacon_url": self.relay_beacon_url,
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -2640,7 +2708,7 @@ class EasyColabT4Desktop(QMainWindow):
     def connect_gradio(self):
         url = self.url_input.text().strip()
         if not url.startswith("http"):
-            QMessageBox.warning(self, "地址无效", "请先输入有效的公网链接（如 https://xxxx.gradio.live 或 https://xxxx.trycloudflare.com）！")
+            QMessageBox.warning(self, "地址无效", "请先输入有效的公网链接（如 https://rc-xxxx.radeon.firstdg.ai、trycloudflare.com 或 gradio.live）！")
             return
         self._save_settings()
         self.btn_connect.setEnabled(False)
