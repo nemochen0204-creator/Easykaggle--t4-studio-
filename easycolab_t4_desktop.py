@@ -242,11 +242,27 @@ LOCAL_IMG_DIR = LOCAL_OUT_ROOT / "images"
 LOCAL_VID_DIR = LOCAL_OUT_ROOT / "videos"
 LOCAL_AUD_DIR = LOCAL_OUT_ROOT / "audio"
 LOCAL_MUX_DIR = LOCAL_OUT_ROOT / "muxed"
+FALLBACK_OUT_ROOT = APP_DIR / "outputs"
 SETTINGS_FILE = LOCAL_OUT_ROOT / "settings.json"
+FALLBACK_SETTINGS_FILE = APP_DIR / "settings.json"
 LOCAL_LOG_FILE = (LOCAL_OUT_ROOT / "logs" / "desktop.log") if IS_FROZEN else (APP_DIR / "logs" / "desktop.log")
 
-for _d in (LOCAL_OUT_ROOT, LOCAL_IMG_DIR, LOCAL_VID_DIR, LOCAL_AUD_DIR, LOCAL_MUX_DIR, LOCAL_LOG_FILE.parent):
-    _d.mkdir(parents=True, exist_ok=True)
+for _d in (LOCAL_OUT_ROOT, LOCAL_IMG_DIR, LOCAL_VID_DIR, LOCAL_AUD_DIR, LOCAL_MUX_DIR, FALLBACK_OUT_ROOT, LOCAL_LOG_FILE.parent):
+    try:
+        _d.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+
+
+def _is_dir_writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".ec_write_test_{os.getpid()}.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
 
 _SUBPROC_KWARGS: dict = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
@@ -303,7 +319,7 @@ def _shell_execute_open(target: str) -> bool:
 
 
 def select_path_in_os(path: Any) -> None:
-    """在文件管理器中打开所在目录并高亮选中目标文件（优先原生 SHOpenFolderAndSelectItems，失败回退纯净环境 explorer）。"""
+    """在文件管理器中打开所在目录并高亮选中目标文件（优先纯净环境 explorer，彻底避免 PySide6 PATH 触发 0xc0000142）。"""
     s = str(path).strip()
     if not s:
         return
@@ -311,73 +327,75 @@ def select_path_in_os(path: Any) -> None:
     if os.name != "nt":
         open_path_in_os(norm)
         return
+    sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+    exp = os.path.join(sysroot, "explorer.exe")
     try:
-        import ctypes
-
-        shell32 = ctypes.windll.shell32
-        ole32 = ctypes.windll.ole32
-        co_res = ole32.CoInitialize(None)
-        try:
-            shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
-            shell32.ILCreateFromPathW.restype = ctypes.c_void_p
-            shell32.SHOpenFolderAndSelectItems.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_uint,
-                ctypes.c_void_p,
-                ctypes.c_ulong,
-            ]
-            shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
-            shell32.ILFree.argtypes = [ctypes.c_void_p]
-            pidl = shell32.ILCreateFromPathW(norm)
-            if pidl:
-                try:
-                    if shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0) == 0:
-                        return
-                finally:
-                    shell32.ILFree(pidl)
-        finally:
-            if co_res in (0, 1):
-                ole32.CoUninitialize()
+        subprocess.Popen(
+            [exp, f"/select,{norm}"],
+            cwd=sysroot,
+            env=_clean_windows_shell_env(),
+            close_fds=True,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        return
     except Exception:
         pass
-    try:
-        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
-        exp = os.path.join(sysroot, "explorer.exe")
-        subprocess.Popen([exp, f"/select,{norm}"], env=_clean_windows_shell_env(), close_fds=True)
-    except Exception:
-        open_path_in_os(os.path.dirname(norm))
+    open_path_in_os(os.path.dirname(norm))
 
 
 def open_path_in_os(path: Any) -> None:
     s = str(path).strip()
     if not s:
         return
-    try:
-        if s.startswith("http://") or s.startswith("https://"):
-            import webbrowser
-
-            if not webbrowser.open(s):
-                _shell_execute_open(s)
-            return
-        norm = os.path.normpath(os.path.abspath(s))
+    if s.startswith("http://") or s.startswith("https://"):
         if os.name == "nt":
-            if _shell_execute_open(norm):
-                return
+            sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+            cmd_exe = os.path.join(sysroot, "System32", "cmd.exe")
             try:
-                os.startfile(norm)
+                subprocess.Popen(
+                    [cmd_exe, "/c", "start", "", s],
+                    cwd=sysroot,
+                    env=_clean_windows_shell_env(),
+                    close_fds=True,
+                    **_SUBPROC_KWARGS,
+                )
                 return
             except Exception:
                 pass
-            sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
-            exp = os.path.join(sysroot, "explorer.exe")
-            if os.path.isdir(norm):
-                subprocess.Popen([exp, norm], env=_clean_windows_shell_env(), close_fds=True)
-            else:
-                subprocess.Popen(["cmd", "/c", "start", "", norm], env=_clean_windows_shell_env(), **_SUBPROC_KWARGS)
-        else:
-            os.startfile(norm)
-    except Exception:
-        pass
+        import webbrowser
+
+        if not webbrowser.open(s):
+            _shell_execute_open(s)
+        return
+
+    norm = os.path.normpath(os.path.abspath(s))
+    if os.name == "nt":
+        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+        exp = os.path.join(sysroot, "explorer.exe")
+        cmd_exe = os.path.join(sysroot, "System32", "cmd.exe")
+        if os.path.isdir(norm):
+            subprocess.Popen(
+                [exp, norm],
+                cwd=sysroot,
+                env=_clean_windows_shell_env(),
+                close_fds=True,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            return
+        try:
+            subprocess.Popen(
+                [cmd_exe, "/c", "start", "", norm],
+                cwd=sysroot,
+                env=_clean_windows_shell_env(),
+                close_fds=True,
+                **_SUBPROC_KWARGS,
+            )
+            return
+        except Exception:
+            if not _shell_execute_open(norm):
+                os.startfile(norm)
+    else:
+        os.startfile(norm)
 
 
 def copy_gradio_file(src: Any, dest_dir: Path, prefix: str, default_ext: str) -> Optional[Path]:
@@ -619,6 +637,7 @@ class EasyColabT4Desktop(QMainWindow):
         self._load_settings()
         self._apply_node_capabilities(self.active_node)
         self._init_clipboard_watcher()
+        self._auto_probe_startup_url()
         if self.active_node in ("modelscope", "amd_radeon") and (self.relay_ch or self.relay_beacon_url):
             self._start_modelscope_beacon_listener(self.relay_beacon_url, self.relay_ch, target_node=self.active_node)
         self.idle_timer.start()
@@ -1597,12 +1616,13 @@ class EasyColabT4Desktop(QMainWindow):
         self.log(f"🔀 已切换算力节点：{self._node_display_name(new_node)}")
 
     def open_local_out_dir(self):
+        target_dir = LOCAL_OUT_ROOT if _is_dir_writable(LOCAL_OUT_ROOT) else FALLBACK_OUT_ROOT
         try:
-            LOCAL_OUT_ROOT.mkdir(parents=True, exist_ok=True)
-            open_path_in_os(LOCAL_OUT_ROOT)
-            self.log(f"📂 已打开本地成片目录：{LOCAL_OUT_ROOT}")
+            target_dir.mkdir(parents=True, exist_ok=True)
+            open_path_in_os(target_dir)
+            self.log(f"📂 已打开本地成片目录：{target_dir}")
         except Exception as e:
-            QMessageBox.warning(self, "打开目录失败", f"目录：{LOCAL_OUT_ROOT}\n错误：{e}")
+            QMessageBox.warning(self, "打开目录失败", f"目录：{target_dir}\n错误：{e}")
 
     def open_kaggle_web(self):
         url = (self.kaggle_nb_input.text().strip() or DEFAULT_KAGGLE_NB_URL).strip()
@@ -1695,6 +1715,54 @@ class EasyColabT4Desktop(QMainWindow):
                 pass
         self._save_settings()
         return self.relay_beacon_url, self.relay_ch
+
+    def _auto_probe_startup_url(self):
+        """启动时静默探活剪贴板或上次保存的公网地址，若云端仍在线则免点击自动直连。"""
+        cands = []
+        try:
+            clip_txt = (QApplication.clipboard().text() or "").strip()
+            if clip_txt and len(clip_txt) <= 300:
+                m = re.search(r"https://[a-zA-Z0-9.-]+\.(?:radeon\.firstdg\.ai|trycloudflare\.com|gradio\.live)", clip_txt)
+                if m:
+                    cands.append(m.group(0).rstrip("/"))
+        except Exception:
+            pass
+        saved_u = self.url_input.text().strip().rstrip("/")
+        if saved_u.startswith("http") and saved_u not in cands:
+            cands.append(saved_u)
+        if not cands:
+            return
+
+        def _probe():
+            import requests
+
+            for u in cands:
+                try:
+                    r = requests.get(u, timeout=4.0, allow_redirects=True)
+                    if r.status_code < 400:
+                        return u
+                except Exception:
+                    continue
+            return ""
+
+        def _on_live(u: str):
+            if not u or self.client is not None:
+                return
+            self._last_clip_url = u
+            if u.endswith(".radeon.firstdg.ai") and self.active_node != "amd_radeon":
+                idx = self.node_combo.findData("amd_radeon")
+                if idx >= 0:
+                    self.node_combo.setCurrentIndex(idx)
+            self.url_input.setText(u)
+            self.node_urls[self.active_node] = u
+            self._save_settings()
+            self.log(f"⚡ 启动自检发现云端服务在线，正在自动直连：{u}")
+            self.connect_gradio()
+
+        w = CallableWorker(_probe)
+        w.succeeded.connect(_on_live)
+        w.failed.connect(lambda _e: None)
+        self._launch_worker(w)
 
     def _init_clipboard_watcher(self):
         try:
@@ -2427,9 +2495,11 @@ class EasyColabT4Desktop(QMainWindow):
         self._launch_worker(w)
 
     def _load_settings(self):
-        if SETTINGS_FILE.exists():
+        candidates = [p for p in (SETTINGS_FILE, FALLBACK_SETTINGS_FILE) if p.exists()]
+        if candidates:
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
             try:
-                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                data = json.loads(candidates[0].read_text(encoding="utf-8"))
                 saved_urls = data.get("node_urls")
                 if isinstance(saved_urls, dict):
                     for k in ("colab", "kaggle", "modelscope", "amd_radeon", "custom"):
@@ -2477,22 +2547,32 @@ class EasyColabT4Desktop(QMainWindow):
             self.node_urls[self.active_node] = self.url_input.text().strip()
             k_nb = self.kaggle_nb_input.text().strip() or DEFAULT_KAGGLE_NB_URL
             self.kaggle_nb_url = k_nb
-            SETTINGS_FILE.write_text(
-                json.dumps(
-                    {
-                        "active_node": self.active_node,
-                        "node_urls": self.node_urls,
-                        "kaggle_nb_url": k_nb,
-                        "gradio_url": self.node_urls.get(self.active_node, ""),
-                        "idle_minutes": int(self.idle_combo.currentData() or 0),
-                        "relay_ch": self.relay_ch,
-                        "relay_beacon_url": self.relay_beacon_url,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+            payload = json.dumps(
+                {
+                    "active_node": self.active_node,
+                    "node_urls": self.node_urls,
+                    "kaggle_nb_url": k_nb,
+                    "gradio_url": self.node_urls.get(self.active_node, ""),
+                    "idle_minutes": int(self.idle_combo.currentData() or 0),
+                    "relay_ch": self.relay_ch,
+                    "relay_beacon_url": self.relay_beacon_url,
+                },
+                ensure_ascii=False,
+                indent=2,
             )
+            wrote_primary = False
+            try:
+                SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                SETTINGS_FILE.write_text(payload, encoding="utf-8")
+                wrote_primary = True
+            except Exception:
+                pass
+            if (not wrote_primary) or FALLBACK_SETTINGS_FILE.exists():
+                try:
+                    FALLBACK_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    FALLBACK_SETTINGS_FILE.write_text(payload, encoding="utf-8")
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -2548,8 +2628,15 @@ class EasyColabT4Desktop(QMainWindow):
     def refresh_history_list(self):
         self.hist_list.clear()
         files = []
-        for d in (LOCAL_IMG_DIR, LOCAL_VID_DIR, LOCAL_AUD_DIR, LOCAL_MUX_DIR):
-            files.extend([p for p in d.iterdir() if p.is_file()])
+        scan_dirs = [LOCAL_IMG_DIR, LOCAL_VID_DIR, LOCAL_AUD_DIR, LOCAL_MUX_DIR]
+        if FALLBACK_OUT_ROOT not in scan_dirs:
+            scan_dirs.append(FALLBACK_OUT_ROOT)
+        for d in scan_dirs:
+            if d.is_dir():
+                try:
+                    files.extend([p for p in d.iterdir() if p.is_file() and not p.name.startswith(".")])
+                except Exception:
+                    pass
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         for p in files[:40]:
             item = QListWidgetItem(f"[{p.parent.name}] {p.name}")
@@ -2902,6 +2989,13 @@ class EasyColabT4Desktop(QMainWindow):
         self._launch_worker(w)
 
     # --- 生图 ---
+    def _stop_img_busy_timer(self):
+        t = getattr(self, "_img_busy_timer", None)
+        if t is not None:
+            t.stop()
+        self.btn_gen_img.setText("✨ 一键生成图片")
+        self.btn_gen_img.setEnabled(True)
+
     def run_generate_image(self):
         if not self._require_client():
             return
@@ -2910,7 +3004,18 @@ class EasyColabT4Desktop(QMainWindow):
             QMessageBox.warning(self, "提示", "请先输入画面提示词！")
             return
         self.btn_gen_img.setEnabled(False)
-        self.log(f"🎨 开始生图：{self.img_model.currentText()} ...")
+        self._img_t0 = time.time()
+        self.btn_gen_img.setText("⏳ 云端加载/生图中 (0s，首次下模型约 2~8 分钟)...")
+        if getattr(self, "_img_busy_timer", None) is None:
+            self._img_busy_timer = QTimer(self)
+            self._img_busy_timer.setInterval(1000)
+            self._img_busy_timer.timeout.connect(
+                lambda: self.btn_gen_img.setText(
+                    f"⏳ 云端加载/生图中 ({int(time.time() - self._img_t0)}s，首次下模型约 2~8 分钟)..."
+                )
+            )
+        self._img_busy_timer.start()
+        self.log(f"🎨 开始生图：{self.img_model.currentText()}（若首次使用该模型需先下载权重，请耐心等待）...")
 
         args = (
             self.img_model.currentData() or self.img_model.currentText(),
@@ -2934,14 +3039,14 @@ class EasyColabT4Desktop(QMainWindow):
         self._launch_worker(w)
 
     def _on_img_failed(self, e):
-        self.btn_gen_img.setEnabled(True)
+        self._stop_img_busy_timer()
         self.log(f"❌ 生图失败：{e}")
         # 异步拉取云端完整日志（含 traceback），绝不在 Qt 主线程同步阻塞
         if self.client is not None:
             self.fetch_remote_log()
 
     def _on_img_done(self, res):
-        self.btn_gen_img.setEnabled(True)
+        self._stop_img_busy_timer()
         saved, log_txt = res
         self.log(log_txt)
         if saved and saved.exists():
