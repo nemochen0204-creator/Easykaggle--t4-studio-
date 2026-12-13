@@ -13,6 +13,7 @@ import functools
 import gc
 import glob
 import inspect
+import json
 import os
 import shutil
 import subprocess
@@ -117,6 +118,120 @@ def get_recent_log(lines: int = 120) -> str:
         return f"(无法读取远端日志: {e})"
     tail = content[-int(lines):]
     return "".join(tail) if tail else "(远端日志为空)"
+
+
+# ==============================================================================
+# 实时任务进度状态（供 /ec/progress 与 /ec/events SSE 实时推流，消除盲等）
+# ==============================================================================
+_SERVER_START_TS = time.time()
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS_STATE: Dict[str, Any] = {
+    "active": False,
+    "task_id": 0,
+    "phase": "idle",
+    "model": "",
+    "step": 0,
+    "total_steps": 0,
+    "percent": 0,
+    "download_mb": 0.0,
+    "detail": "空闲",
+    "started_at": 0.0,
+    "updated_at": time.time(),
+}
+
+
+def _set_progress(
+    *,
+    active: Optional[bool] = None,
+    task_id: Optional[int] = None,
+    phase: Optional[str] = None,
+    model: Optional[str] = None,
+    step: Optional[int] = None,
+    total_steps: Optional[int] = None,
+    percent: Optional[int] = None,
+    download_mb: Optional[float] = None,
+    detail: Optional[str] = None,
+    started_at: Optional[float] = None,
+) -> None:
+    with _PROGRESS_LOCK:
+        if active is not None:
+            _PROGRESS_STATE["active"] = bool(active)
+        if task_id is not None:
+            _PROGRESS_STATE["task_id"] = int(task_id)
+        if phase is not None:
+            _PROGRESS_STATE["phase"] = str(phase)
+        if model is not None:
+            _PROGRESS_STATE["model"] = str(model)
+        if step is not None:
+            _PROGRESS_STATE["step"] = int(step)
+        if total_steps is not None:
+            _PROGRESS_STATE["total_steps"] = int(total_steps)
+        if percent is not None:
+            _PROGRESS_STATE["percent"] = max(0, min(100, int(percent)))
+        if download_mb is not None:
+            _PROGRESS_STATE["download_mb"] = round(float(download_mb), 1)
+        if detail is not None:
+            _PROGRESS_STATE["detail"] = str(detail)
+        if started_at is not None:
+            _PROGRESS_STATE["started_at"] = float(started_at)
+        _PROGRESS_STATE["updated_at"] = time.time()
+
+
+def _get_progress_snapshot() -> Dict[str, Any]:
+    with _PROGRESS_LOCK:
+        snap = dict(_PROGRESS_STATE)
+    if snap.get("active") and snap.get("started_at"):
+        snap["elapsed_sec"] = round(max(0.0, time.time() - float(snap["started_at"])), 1)
+    else:
+        snap["elapsed_sec"] = 0.0
+    return snap
+
+
+def _hf_cache_dir_bytes() -> int:
+    roots = []
+    for cand in (
+        os.environ.get("HF_HUB_CACHE"),
+        os.path.join(os.environ.get("HF_HOME", ""), "hub") if os.environ.get("HF_HOME") else "",
+        os.path.expanduser("~/.cache/huggingface/hub"),
+    ):
+        if cand and os.path.isdir(cand) and cand not in roots:
+            roots.append(cand)
+    total = 0
+    for root in roots:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, fn))
+                except OSError:
+                    pass
+    return total
+
+
+@contextmanager
+def _watch_download_progress(model_label: str):
+    """模型下载/加载期间每 1.2 秒统计缓存新增字节数，实时推送到 /ec/events。"""
+    stop_ev = threading.Event()
+    base_bytes = _hf_cache_dir_bytes()
+
+    def _poll():
+        while not stop_ev.wait(1.2):
+            cur = _hf_cache_dir_bytes()
+            delta_mb = max(0.0, (cur - base_bytes) / (1024 * 1024))
+            if delta_mb >= 1.0:
+                size_str = f"{delta_mb / 1024:.2f} GB" if delta_mb >= 1024 else f"{delta_mb:.0f} MB"
+                _set_progress(
+                    phase="downloading",
+                    download_mb=delta_mb,
+                    percent=min(32, 8 + int(delta_mb / 250)),
+                    detail=f"正在下载/加载 {model_label}（已落盘 +{size_str}）",
+                )
+
+    t = threading.Thread(target=_poll, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop_ev.set()
 
 
 def _timestamp_name(prefix: str, ext: str) -> str:
@@ -368,6 +483,27 @@ def shutdown_remote_server() -> str:
 # 1. AI 生图引擎（适配免费 T4 15GB 显存 + 12.7GB 内存）
 # ==============================================================================
 IMAGE_MODELS = {
+    "FLUX.2 Klein 4B (Apache-2.0 · 中英文极速旗舰 · 4步)": {
+        "key": "img_flux2_klein",
+        "repo": "black-forest-labs/FLUX.2-klein-4B",
+        "steps": 4,
+        "cfg": 1.0,
+        "desc": "Black Forest Labs 新一代开源 Apache-2.0 极速旗舰（免鉴权），原生理解中英文，仅需 4 步即可出商业级光影质感（约 6~10 秒/张）。",
+    },
+    "Qwen-Image 2.1 Turbo (7B DiT · 中文海报/排版王者 · 8步)": {
+        "key": "img_qwen_image_21",
+        "repo": "Qwen/Qwen-Image-2.1-Turbo",
+        "steps": 8,
+        "cfg": 1.0,
+        "desc": "通义 7B DiT + Qwen3-VL-8B 极速版（免鉴权），8 步直出高精度中英文排版与国风海报（约 30GB 权重，推荐 48G/192G 节点）。",
+    },
+    "SANA-Sprint 1.6B (Apache-2.0 · 2步4秒超快草图)": {
+        "key": "img_sana_sprint",
+        "repo": "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers",
+        "steps": 2,
+        "cfg": 4.5,
+        "desc": "NVIDIA 1.6B 线性 DiT 极速架构（Apache-2.0 免鉴权），2 步约 4 秒生成 1024px 高清图，适合快速抽卡与构图探索。",
+    },
     "RealVisXL V5.0 Lightning (写实摄影极速 · 6步 · T4推荐)": {
         "key": "img_realvisxl",
         "repo": "SG161222/RealVisXL_V5.0_Lightning",
@@ -429,6 +565,18 @@ IMAGE_RATIOS = {
 }
 
 IMAGE_PRESETS = [
+    [
+        "FLUX.2 Klein 4B (Apache-2.0 · 中英文极速旗舰 · 4步)",
+        "极简京都秋日旅行海报，清晨薄雾中的朱红鸟居与石板路，落叶飘散在暖金色晨光里，商业摄影级光影与细腻材质，顶部居中留白",
+        "",
+        "3:4 竖版海报 (768 × 1024)",
+    ],
+    [
+        "Qwen-Image 2.1 Turbo (7B DiT · 中文海报/排版王者 · 8步)",
+        "新中式植物志展陈海报，深绿釉色陶瓷花瓶插着几枝带露水的白色玉兰花，柔和自然侧光，顶部精致宋体大字「春山玉兰」，底部小字「2026 东方美学特展」，构图高级克制",
+        "",
+        "3:4 竖版海报 (768 × 1024)",
+    ],
     [
         "Z-Image-Turbo (4-bit · 中英文/海报极强 · 9步 · 较慢)",
         "电影级写实摄影，一位身穿红色刺绣汉服的中国年轻女子站在西安大雁塔夜景前，手持折扇，灯笼暖光映照面部，浅景深虚化背景，海报顶部有精致金色书法字「长安夜」，超高清细节",
@@ -500,6 +648,104 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
     cfg = IMAGE_MODELS[model_label]
     key = cfg["key"]
     repo = cfg["repo"]
+
+    if key == "img_flux2_klein":
+        import diffusers
+
+        factory = getattr(diffusers, "Flux2KleinPipeline", None) or getattr(diffusers, "AutoPipelineForText2Image", None)
+        if factory is None or (not hasattr(diffusers, "Flux2KleinPipeline")):
+            raise RuntimeError(
+                f"❌ 当前 diffusers 版本 ({getattr(diffusers, '__version__', '?')}) 尚未包含 Flux2KleinPipeline，"
+                "请升级云端依赖：pip install -U 'diffusers>=0.41.0' transformers accelerate"
+            )
+        dtype = torch.bfloat16 if _use_full_bf16() else torch.float16
+        load_kwargs: Dict[str, Any] = {
+            "torch_dtype": dtype,
+            "low_cpu_mem_usage": True,
+            "force_download": force_download,
+        }
+        used_dev_map = False
+        if (not _is_high_vram()) and torch.cuda.device_count() >= 2:
+            load_kwargs["device_map"] = "balanced"
+            used_dev_map = True
+        _log_line(f"🚀 加载 FLUX.2 Klein 4B ({repo}, dtype={dtype}, device_map={load_kwargs.get('device_map')})")
+        pipe = factory.from_pretrained(repo, **load_kwargs)
+        if not used_dev_map:
+            if _is_high_vram():
+                try:
+                    pipe.to("cuda")
+                except torch.cuda.OutOfMemoryError:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    pipe.enable_model_cpu_offload()
+            else:
+                if hasattr(pipe, "vae") and pipe.vae is not None and hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
+                pipe.enable_model_cpu_offload()
+        return pipe
+
+    if key == "img_qwen_image_21":
+        import diffusers
+
+        factory = getattr(diffusers, "QwenImage21Pipeline", None)
+        if factory is None:
+            raise RuntimeError(
+                f"❌ 当前 diffusers 版本 ({getattr(diffusers, '__version__', '?')}) 尚未包含 QwenImage21Pipeline，"
+                "请升级云端依赖：pip install -U 'diffusers>=0.41.0' transformers accelerate"
+            )
+        _log_line(f"🚀 加载 Qwen-Image 2.1 Turbo ({repo}, BF16)")
+        pipe = factory.from_pretrained(
+            repo,
+            torch_dtype=torch.bfloat16,
+            low_cpu_mem_usage=True,
+            force_download=force_download,
+        )
+        if _gpu_total_vram_gb() >= 44:
+            try:
+                pipe.to("cuda")
+            except torch.cuda.OutOfMemoryError:
+                _log_line("⚠️ Qwen-Image 2.1 常驻显存不足，自动切换 model_cpu_offload")
+                gc.collect()
+                torch.cuda.empty_cache()
+                if hasattr(pipe, "vae") and pipe.vae is not None and hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
+                pipe.enable_model_cpu_offload()
+        else:
+            if hasattr(pipe, "vae") and pipe.vae is not None and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
+            pipe.enable_model_cpu_offload()
+        return pipe
+
+    if key == "img_sana_sprint":
+        import diffusers
+
+        factory = getattr(diffusers, "SanaSprintPipeline", None) or getattr(diffusers, "AutoPipelineForText2Image", None)
+        if factory is None:
+            raise RuntimeError("当前 diffusers 缺少 SanaSprintPipeline，请升级 diffusers>=0.41.0")
+        _log_line(f"🚀 加载 SANA-Sprint 1.6B ({repo}, BF16)")
+        pipe = factory.from_pretrained(
+            repo,
+            torch_dtype=torch.bfloat16,
+            low_cpu_mem_usage=True,
+            force_download=force_download,
+        )
+        # Turing (sm_75, T4) 缺少 AutoencoderDC 所需 bf16 conv2d 引擎：仅把 VAE 升为 fp32 绕开 cuDNN 报错
+        if _is_turing_or_older() and getattr(pipe, "vae", None) is not None:
+            pipe.vae.to(dtype=torch.float32)
+            _orig_dec = pipe.vae.decode
+
+            @functools.wraps(_orig_dec)
+            def _decode_fp32(z, *a, **kw):
+                if hasattr(z, "dtype") and z.dtype != torch.float32:
+                    z = z.to(dtype=torch.float32)
+                return _orig_dec(z, *a, **kw)
+
+            pipe.vae.decode = _decode_fp32
+        if _is_high_vram():
+            pipe.to("cuda")
+        else:
+            pipe.enable_model_cpu_offload()
+        return pipe
 
     if key == "img_z_image_turbo":
         from diffusers import ZImagePipeline
@@ -736,34 +982,88 @@ def generate_image(
     use_seed = int(time.time() * 1000) % (2**31 - 1) if randomize_seed else int(seed)
     width, height = IMAGE_RATIOS.get(ratio_label, (1024, 1024))
     model_cfg = IMAGE_MODELS[model_label]
+    total_steps = max(1, int(steps))
+    task_id = int(time.time() * 1000) % 10_000_000
+    _set_progress(
+        active=True,
+        task_id=task_id,
+        phase="loading",
+        model=model_label,
+        step=0,
+        total_steps=total_steps,
+        percent=5,
+        download_mb=0.0,
+        detail=f"正在准备 {model_label}（首次使用将自动下载模型权重）",
+        started_at=t0,
+    )
 
     def _run(pipe):
         mkey = model_cfg["key"]
-        is_flux = mkey in ("img_flux_schnell", "img_flux_dev")
-        gen_device = "cpu" if (mkey == "img_z_image_turbo" or is_flux) else "cuda"
+        is_flux1 = mkey in ("img_flux_schnell", "img_flux_dev")
+        is_modern_dit = mkey in ("img_flux2_klein", "img_qwen_image_21", "img_sana_sprint", "img_z_image_turbo")
+        gen_device = "cpu" if (is_flux1 or is_modern_dit) else "cuda"
         generator = torch.Generator(device=gen_device).manual_seed(use_seed)
 
-        kwargs = dict(
+        try:
+            call_params = set(inspect.signature(pipe.__call__).parameters.keys())
+        except Exception:
+            call_params = set()
+
+        kwargs: Dict[str, Any] = dict(
             prompt=prompt.strip(),
             width=width,
             height=height,
-            num_inference_steps=int(steps),
-            guidance_scale=float(cfg_scale),
+            num_inference_steps=total_steps,
             generator=generator,
         )
-        if is_flux:
-            kwargs["max_sequence_length"] = 256 if mkey == "img_flux_schnell" else 512
-        elif mkey != "img_z_image_turbo" and neg_prompt and neg_prompt.strip():
-            kwargs["negative_prompt"] = neg_prompt.strip()
+        if mkey == "img_qwen_image_21" and "true_cfg_scale" in call_params:
+            kwargs["true_cfg_scale"] = float(cfg_scale)
+            if float(cfg_scale) > 1.0 and neg_prompt and neg_prompt.strip() and "negative_prompt" in call_params:
+                kwargs["negative_prompt"] = neg_prompt.strip()
+        else:
+            if (not call_params) or ("guidance_scale" in call_params):
+                kwargs["guidance_scale"] = float(cfg_scale)
+            if is_flux1 and ((not call_params) or ("max_sequence_length" in call_params)):
+                kwargs["max_sequence_length"] = 256 if mkey == "img_flux_schnell" else 512
+            elif (
+                mkey not in ("img_z_image_turbo", "img_flux2_klein", "img_sana_sprint", "img_qwen_image_21")
+                and neg_prompt
+                and neg_prompt.strip()
+                and ((not call_params) or ("negative_prompt" in call_params))
+            ):
+                kwargs["negative_prompt"] = neg_prompt.strip()
+
+        if "callback_on_step_end" in call_params:
+            def _step_cb(_pipe, step_idx, _timestep, cb_kwargs):
+                cur_step = min(total_steps, int(step_idx) + 1)
+                pct = 35 + int((cur_step / total_steps) * 60)
+                _set_progress(
+                    phase="sampling",
+                    step=cur_step,
+                    total_steps=total_steps,
+                    percent=pct,
+                    detail=f"GPU 采样中：第 {cur_step}/{total_steps} 步 ({pct}%)",
+                )
+                return cb_kwargs
+
+            kwargs["callback_on_step_end"] = _step_cb
 
         with torch.inference_mode():
             return pipe(**kwargs).images[0]
 
     try:
         progress(0.1, desc=f"正在加载 {model_label}（首次需下载权重）...")
-        pipe = MODEL_MANAGER.get_or_load(model_cfg["key"], lambda: _load_image_pipeline(model_label), slot="visual")
+        with _watch_download_progress(model_label):
+            pipe = MODEL_MANAGER.get_or_load(model_cfg["key"], lambda: _load_image_pipeline(model_label), slot="visual")
 
-        progress(0.35, desc="正在 T4 GPU 上采样生成图像...")
+        _set_progress(
+            phase="sampling",
+            step=0,
+            total_steps=total_steps,
+            percent=35,
+            detail=f"权重已就绪，开始 GPU 采样（0/{total_steps} 步）...",
+        )
+        progress(0.35, desc="正在云端 GPU 上采样生成图像...")
         try:
             image = _run(pipe)
         except torch.cuda.OutOfMemoryError:
@@ -788,9 +1088,18 @@ def generate_image(
                 _log_line(f"⚠️ 仍然 OOM：降分辨率重试 {ow}x{oh} -> {width}x{height}")
                 image = _run(pipe)
 
+        _set_progress(phase="saving", percent=97, detail="正在保存高清成品图片...")
         out_path = os.path.join(IMG_DIR, _timestamp_name(model_cfg["key"], "png"))
         image.save(out_path)
         elapsed = time.time() - t0
+        _set_progress(
+            active=False,
+            phase="done",
+            step=total_steps,
+            total_steps=total_steps,
+            percent=100,
+            detail=f"生图完成（耗时 {elapsed:.1f}s，{width}×{height}）",
+        )
         return (
             out_path,
             f"✅ 生图完成！耗时 {elapsed:.1f} 秒｜分辨率 {width}×{height}｜Seed: {use_seed}\n保存路径：{out_path}",
@@ -801,6 +1110,11 @@ def generate_image(
         report = _exc_report(e)
         traceback.print_exc()
         _log_line("=== generate_image FAILED ===\n" + report)
+        _set_progress(
+            active=False,
+            phase="error",
+            detail=f"生图失败：{type(e).__name__}: {str(e)[:120]}",
+        )
         return None, f"❌ 生图失败：\n{report}", use_seed, get_system_status_md()
 
 
@@ -2200,6 +2514,173 @@ def build_ui() -> gr.Blocks:
     return demo
 
 
+def _mount_ec_http_api(app) -> None:
+    """挂载轻量原生 HTTP + SSE 接口到 Gradio FastAPI 实例，供桌面端与 MCP Server 绕开 Gradio 队列 404 并实时拉流。"""
+    if app is None or getattr(app, "_ec_api_mounted", False):
+        return
+    try:
+        from fastapi import Body, HTTPException
+        from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+    except Exception as e:
+        _log_line(f"⚠️ 无法挂载 /ec HTTP/SSE 接口：{e}")
+        return
+
+    @app.get("/ec/health")
+    def ec_health():
+        gpu_ok = torch.cuda.is_available()
+        vram_used = 0.0
+        vram_total = 0.0
+        gpu_name = "CPU"
+        if gpu_ok:
+            try:
+                gpu_name = torch.cuda.get_device_name(0)
+                vram_used = round(torch.cuda.memory_allocated(0) / (1024**3), 2)
+                vram_total = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 1)
+            except Exception:
+                pass
+        return JSONResponse(
+            {
+                "ok": True,
+                "protocol": "ec-http-v1",
+                "gpu": gpu_name,
+                "rocm": IS_ROCM,
+                "vram_used_gb": vram_used,
+                "vram_total_gb": vram_total,
+                "current_model": MODEL_MANAGER.current_key() or "",
+                "uptime_sec": round(time.time() - _SERVER_START_TS, 1),
+                "progress": _get_progress_snapshot(),
+                "status_md": get_system_status_md(),
+            }
+        )
+
+    @app.get("/ec/progress")
+    def ec_progress():
+        return JSONResponse(_get_progress_snapshot())
+
+    @app.get("/ec/events")
+    async def ec_events():
+        async def _gen():
+            last_payload = ""
+            heartbeat_ts = 0.0
+            while True:
+                snap = _get_progress_snapshot()
+                data_str = json.dumps(snap, ensure_ascii=False)
+                now = time.time()
+                if data_str != last_payload or (now - heartbeat_ts) >= 5.0:
+                    last_payload = data_str
+                    heartbeat_ts = now
+                    yield f"event: progress\ndata: {data_str}\n\n"
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/ec/logs")
+    def ec_logs(lines: int = 120):
+        return JSONResponse({"ok": True, "log": get_recent_log(lines)})
+
+    @app.get("/ec/models")
+    def ec_models():
+        return JSONResponse(
+            {
+                "ok": True,
+                "image_models": [
+                    {
+                        "label": label,
+                        "key": cfg["key"],
+                        "repo": cfg["repo"],
+                        "steps": cfg["steps"],
+                        "cfg": cfg["cfg"],
+                        "desc": cfg["desc"],
+                    }
+                    for label, cfg in IMAGE_MODELS.items()
+                ],
+                "ratios": list(IMAGE_RATIOS.keys()),
+            }
+        )
+
+    @app.post("/ec/unload_vram")
+    def ec_unload_vram():
+        MODEL_MANAGER.unload()
+        return JSONResponse({"ok": True, "message": "显存已释放", "status_md": get_system_status_md()})
+
+    @app.post("/ec/generate_image")
+    def ec_generate_image(payload: Dict[str, Any] = Body(...)):
+        model_label = str(payload.get("model_label") or "").strip()
+        if model_label not in IMAGE_MODELS:
+            # 支持按 key 或模糊前缀匹配（方便 MCP/自动化调用）
+            low = model_label.lower()
+            matched = None
+            for lbl, cfg in IMAGE_MODELS.items():
+                if low == cfg["key"].lower() or (low and low in lbl.lower()):
+                    matched = lbl
+                    break
+            if not matched:
+                matched = next(iter(IMAGE_MODELS.keys()))
+            model_label = matched
+        cfg = IMAGE_MODELS[model_label]
+        prompt = str(payload.get("prompt") or "").strip()
+        neg_prompt = str(payload.get("neg_prompt") or "")
+        ratio_label = str(payload.get("ratio_label") or "1:1 方形 (1024 × 1024)")
+        if ratio_label not in IMAGE_RATIOS:
+            ratio_label = "1:1 方形 (1024 × 1024)"
+        steps = int(payload.get("steps") or cfg["steps"])
+        cfg_scale = float(payload.get("cfg_scale") if payload.get("cfg_scale") is not None else cfg["cfg"])
+        seed = int(payload.get("seed") or 42)
+        randomize_seed = bool(payload.get("randomize_seed", True))
+        t0 = time.time()
+        out_path, log_txt, used_seed, status_md = generate_image(
+            model_label,
+            prompt,
+            neg_prompt,
+            ratio_label,
+            steps,
+            cfg_scale,
+            seed,
+            randomize_seed,
+            progress=lambda *a, **k: None,
+        )
+        if not out_path or not os.path.isfile(out_path):
+            return JSONResponse(
+                {"ok": False, "error": log_txt, "seed": used_seed, "status_md": status_md},
+                status_code=500,
+            )
+        rel_name = os.path.relpath(out_path, OUTPUT_DIR).replace("\\", "/")
+        return JSONResponse(
+            {
+                "ok": True,
+                "model_label": model_label,
+                "path": out_path,
+                "rel_path": rel_name,
+                "artifact_url": f"/ec/artifact?path={rel_name}",
+                "seed": used_seed,
+                "elapsed_sec": round(time.time() - t0, 2),
+                "log": log_txt,
+                "status_md": status_md,
+            }
+        )
+
+    @app.get("/ec/artifact")
+    def ec_artifact(path: str):
+        clean_rel = str(path or "").lstrip("/\\")
+        cand = os.path.abspath(os.path.join(OUTPUT_DIR, clean_rel))
+        out_root = os.path.abspath(OUTPUT_DIR)
+        try:
+            if os.path.commonpath([out_root, cand]) != out_root:
+                raise HTTPException(status_code=403, detail="Forbidden path")
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Forbidden path")
+        if not os.path.isfile(cand):
+            raise HTTPException(status_code=404, detail="Artifact not found")
+        return FileResponse(cand, filename=os.path.basename(cand))
+
+    app._ec_api_mounted = True
+    _log_line("✅ 已挂载原生 HTTP/SSE 接口：/ec/health, /ec/progress, /ec/events, /ec/generate_image, /ec/artifact")
+
+
 def main():
     _start_idle_watchdog()
     ui = build_ui()
@@ -2215,6 +2696,8 @@ def main():
         "inline": False,
         "allowed_paths": [OUTPUT_DIR, BASE_DIR, tempfile.gettempdir()],
     }
+    if "prevent_thread_lock" in launch_sig.parameters:
+        launch_kwargs["prevent_thread_lock"] = True
     if "css" in launch_sig.parameters:
         launch_kwargs["css"] = CUSTOM_CSS
 
@@ -2224,7 +2707,20 @@ def main():
     else:
         print(f"🚀 EasyKaggle-T4 Studio 本地服务已监听 0.0.0.0:{server_port}（由外部隧道暴露公网）...")
     print("=" * 72 + "\n")
-    ui.launch(**launch_kwargs)
+    launched = ui.launch(**launch_kwargs)
+    fast_app = getattr(ui, "app", None)
+    if fast_app is None and isinstance(launched, tuple) and launched:
+        fast_app = launched[0]
+    _mount_ec_http_api(fast_app)
+    if launch_kwargs.get("prevent_thread_lock"):
+        if hasattr(ui, "block_thread"):
+            ui.block_thread()
+        else:
+            try:
+                while True:
+                    time.sleep(1.0)
+            except KeyboardInterrupt:
+                pass
 
 
 if __name__ == "__main__":

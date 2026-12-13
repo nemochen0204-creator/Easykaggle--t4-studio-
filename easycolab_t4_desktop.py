@@ -72,6 +72,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -106,6 +107,24 @@ DEFAULT_MODELSCOPE_URL = "https://www.modelscope.cn/my/mynotebook"
 DEFAULT_AMD_RADEON_URL = "https://developer.amd.com.cn/radeon/"
 
 IMAGE_MODEL_SPECS: Dict[str, dict] = {
+    "flux2_klein": {
+        "api_key": "FLUX.2 Klein 4B (Apache-2.0 · 中英文极速旗舰 · 4步)",
+        "steps": 4,
+        "cfg": 1.0,
+        "default_label": "FLUX.2 Klein 4B (Apache-2.0 · 中英文极速旗舰 · 4步)",
+    },
+    "qwen_image_21": {
+        "api_key": "Qwen-Image 2.1 Turbo (7B DiT · 中文海报/排版王者 · 8步)",
+        "steps": 8,
+        "cfg": 1.0,
+        "default_label": "Qwen-Image 2.1 Turbo (7B DiT · 中文海报/排版王者 · 8步)",
+    },
+    "sana_sprint": {
+        "api_key": "SANA-Sprint 1.6B (Apache-2.0 · 2步4秒超快草图)",
+        "steps": 2,
+        "cfg": 4.5,
+        "default_label": "SANA-Sprint 1.6B (Apache-2.0 · 2步4秒超快草图)",
+    },
     "realvisxl": {
         "api_key": "RealVisXL V5.0 Lightning (写实摄影极速 · 6步 · T4推荐)",
         "steps": 6,
@@ -178,24 +197,27 @@ AUDIO_ENGINE_ORDER = ("edge", "f5", "gpt_sovits", "indextts2", "cosyvoice2")
 
 NODE_CAPABILITIES: Dict[str, dict] = {
     "colab": {
-        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x"],
+        "img_ids": ["flux2_klein", "sana_sprint", "realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x"],
         "vid_ids": ["wan21", "ltx_t2v", "ltx_i2v"],
         "aud_ids": ["edge", "f5", "gpt_sovits", "indextts2"],
-        "img_hint": "🟢 Colab T4 (15G显存/12.7G内存)：已隐藏超内存必崩的 Kolors 可图，其余 6 款走 FP16 / 4-bit 稳跑",
+        "img_hint": "🟢 Colab T4 (15G显存/12.7G内存)：推荐优先用 FLUX.2 Klein 4B / SANA-Sprint / RealVisXL 极速出图（已隐藏超内存的 Kolors 与 Qwen-Image 2.1）",
         "vid_hint": "🟢 Colab T4：已开启 4-bit 文本编码器防爆内存，推荐优先使用 640×384 (33~49 帧)",
         "aud_hint": "🟢 Colab T4：支持 4 款稳跑语音引擎；已隐藏依赖 conda/pynini 的 CosyVoice 2",
     },
     "kaggle": {
-        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x", "kolors"],
+        "img_ids": ["flux2_klein", "sana_sprint", "realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x", "kolors"],
         "vid_ids": ["wan21", "ltx_t2v", "ltx_i2v"],
         "aud_ids": ["edge", "f5", "gpt_sovits", "indextts2", "cosyvoice2"],
-        "img_hint": "🟢 Kaggle 双卡 T4×2 (30G显存/31.3G内存)：内存充裕，全部 7 款生图模型均可运行",
+        "img_hint": "🟢 Kaggle 双卡 T4×2 (30G显存/31.3G内存)：FLUX.2 Klein 4B 双卡平衡约 6~10 秒出图，其余 8 款均可稳跑",
         "vid_hint": "🟢 Kaggle 双卡 T4×2：GPU0 负责视频生成，支持全部 3 款模型与 480P 高清",
         "aud_hint": "🟢 Kaggle 双卡 T4×2：全部 5 款语音引擎可用，克隆引擎自动隔离至 GPU1，与生图并行不抢显存",
     },
     "modelscope": {
-        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "juggernaut_x", "kolors"],
+        "img_ids": ["flux2_klein", "qwen_image_21", "sana_sprint", "realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "juggernaut_x", "kolors"],
         "img_labels": {
+            "flux2_klein": "FLUX.2 Klein 4B (满血 BF16 常驻 · 中英文极速 · 4步 · 强烈推荐)",
+            "qwen_image_21": "Qwen-Image 2.1 Turbo (满血 BF16 常驻 · 中文海报/排版王者 · 8步)",
+            "sana_sprint": "SANA-Sprint 1.6B (满血 BF16 常驻 · 2步4秒极速草图)",
             "realvisxl": "RealVisXL V5.0 Lightning (FP16 常驻极速 · 6步)",
             "animagine4": "Animagine XL 4.0 (FP16 常驻 · 二次元插画 · 25步)",
             "z_image_turbo": "Z-Image-Turbo (满血原版 BF16 常驻 · 中英文/海报 · 9步)",
@@ -210,14 +232,17 @@ NODE_CAPABILITIES: Dict[str, dict] = {
             "ltx_i2v": "LTX-Video 2B (满血 BF16 · 首帧图生视频 I2V)",
         },
         "aud_ids": ["edge"],
-        "img_hint": "🔴 魔搭 ROCm (192G/200G)：自动跳过 4-bit 跑满血 BF16；已隐藏需 HF 授权的 FLUX.1-dev",
+        "img_hint": "🔴 魔搭 ROCm (192G/200G)：全系满血 BF16 常驻，新增 FLUX.2 Klein 4B / Qwen-Image 2.1 / SANA-Sprint（隐藏需授权的 FLUX.1-dev）",
         "vid_hint": "🔴 魔搭 ROCm：支持全系满血 BF16 视频生成与 I2V（配合 Edge-TTS 与 FFmpeg 一键成片）",
         "aud_hint": "🔴 魔搭 ROCm (Py3.12)：已仅显示稳跑的 Edge-TTS；不兼容 ROCm/Py3.12 的克隆仓库已自动隐藏",
     },
     "amd_radeon": {
-        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "juggernaut_x", "kolors"],
+        "img_ids": ["flux2_klein", "qwen_image_21", "sana_sprint", "realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "juggernaut_x", "kolors"],
         "img_labels": {
-            "realvisxl": "RealVisXL V5.0 Lightning (FP16 常驻极速 · 6步 · 强烈推荐)",
+            "flux2_klein": "FLUX.2 Klein 4B (满血 BF16 常驻 · 中英文极速 · 4步 · 强烈推荐)",
+            "qwen_image_21": "Qwen-Image 2.1 Turbo (满血 BF16 · 中文海报/排版王者 · 8步)",
+            "sana_sprint": "SANA-Sprint 1.6B (满血 BF16 常驻 · 2步4秒极速草图)",
+            "realvisxl": "RealVisXL V5.0 Lightning (FP16 常驻极速 · 6步)",
             "animagine4": "Animagine XL 4.0 (FP16 常驻 · 二次元插画 · 25步)",
             "z_image_turbo": "Z-Image-Turbo (满血 BF16 常驻 · 中英文/海报 · 9步)",
             "flux_schnell": "FLUX.1-schnell (满血 BF16 · W7900D 48G 常驻 · 4步)",
@@ -231,15 +256,15 @@ NODE_CAPABILITIES: Dict[str, dict] = {
             "ltx_i2v": "LTX-Video 2B (满血 BF16 常驻 · 首帧图生视频 I2V)",
         },
         "aud_ids": ["edge"],
-        "img_hint": "🔴 AMD Radeon Cloud (W7900D 48G · 55G RAM · ROCm 7.2)：官方 rc-tunnel 直连，全系满血 BF16 常驻（隐藏需 Token 的 FLUX.1-dev）",
+        "img_hint": "🔴 AMD Radeon Cloud (W7900D 48G · 55G RAM · ROCm 7.2)：官方 rc-tunnel 直连，新增 FLUX.2 Klein 4B / Qwen-Image 2.1 / SANA-Sprint 满血 BF16",
         "vid_hint": "🔴 AMD Radeon Cloud (48G 显存)：Wan2.1-1.3B 与 LTX-Video 2B 全系满血 BF16 常驻高速出片",
         "aud_hint": "🔴 AMD Radeon Cloud (ROCm 7.2 · Py3.12)：已仅显示稳跑的 Edge-TTS；不兼容的克隆仓库已自动隐藏",
     },
     "custom": {
-        "img_ids": ["realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x", "kolors"],
+        "img_ids": ["flux2_klein", "qwen_image_21", "sana_sprint", "realvisxl", "animagine4", "z_image_turbo", "flux_schnell", "flux_dev", "juggernaut_x", "kolors"],
         "vid_ids": ["wan21", "ltx_t2v", "ltx_i2v"],
         "aud_ids": ["edge", "f5", "gpt_sovits", "indextts2", "cosyvoice2"],
-        "img_hint": "🖥️ 自定义节点：已显示全部 7 款生图模型（精度与显存策略由远端硬件自动适配）",
+        "img_hint": "🖥️ 自定义节点：已显示全部 10 款生图模型（精度与显存策略由远端硬件自动适配）",
         "vid_hint": "🖥️ 自定义节点：已显示全部 3 款视频模式",
         "aud_hint": "🖥️ 自定义节点：已显示全部 5 款语音引擎（需远端已安装对应依赖）",
     },
@@ -520,6 +545,65 @@ class CallableWorker(QThread):
         except Exception as e:
             traceback.print_exc()
             self.failed.emit(str(e))
+
+
+class ProgressStreamWorker(QThread):
+    """订阅云端 /ec/events SSE 实时进度流（代理不支持流式时自动回退 /ec/progress 1.2s 轮询）。"""
+
+    progress_update = Signal(dict)
+
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_url = base_url.rstrip("/")
+        self._stop_flag = False
+
+    def stop(self):
+        self._stop_flag = True
+
+    def run(self):
+        import requests
+
+        events_url = f"{self.base_url}/ec/events"
+        poll_url = f"{self.base_url}/ec/progress"
+        while not self._stop_flag:
+            sse_ok = False
+            try:
+                with requests.get(events_url, stream=True, timeout=(5, 20)) as resp:
+                    if resp.status_code == 200 and "text/event-stream" in (resp.headers.get("content-type") or ""):
+                        sse_ok = True
+                        for raw in resp.iter_lines(decode_unicode=True):
+                            if self._stop_flag:
+                                return
+                            if not raw or not raw.startswith("data:"):
+                                continue
+                            payload = raw[5:].strip()
+                            try:
+                                snap = json.loads(payload)
+                                if isinstance(snap, dict):
+                                    self.progress_update.emit(snap)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            if self._stop_flag:
+                return
+            if not sse_ok:
+                try:
+                    r = requests.get(poll_url, timeout=4)
+                    if r.status_code == 200:
+                        snap = r.json()
+                        if isinstance(snap, dict):
+                            self.progress_update.emit(snap)
+                    elif r.status_code in (404, 405):
+                        return
+                except Exception:
+                    pass
+                for _ in range(12):
+                    if self._stop_flag:
+                        return
+                    time.sleep(0.1)
+            else:
+                time.sleep(0.5)
 
 
 # ==============================================================================
@@ -1012,12 +1096,12 @@ class EasyColabT4Desktop(QMainWindow):
 
         param_row = QHBoxLayout()
         self.img_steps = QSpinBox()
-        self.img_steps.setRange(4, 40)
-        self.img_steps.setValue(6)
+        self.img_steps.setRange(1, 50)
+        self.img_steps.setValue(4)
         self.img_cfg = QDoubleSpinBox()
         self.img_cfg.setRange(0.0, 12.0)
         self.img_cfg.setSingleStep(0.5)
-        self.img_cfg.setValue(1.8)
+        self.img_cfg.setValue(1.0)
         self.img_rand = QCheckBox("随机种子")
         self.img_rand.setChecked(True)
         param_row.addWidget(QLabel("步数:"))
@@ -1030,18 +1114,34 @@ class EasyColabT4Desktop(QMainWindow):
 
         # 一键模板按钮
         preset_row = QHBoxLayout()
+        p0 = QPushButton("模板: FLUX.2极速")
+        pq = QPushButton("模板: Qwen2.1海报")
         p1 = QPushButton("模板: 汉服中文海报")
         p2 = QPushButton("模板: 写实电影人像")
         p3 = QPushButton("模板: 赛博二次元")
-        p4 = QPushButton("模板: FLUX极速大片")
-        p5 = QPushButton("模板: Kolors中文国潮")
+        p5 = QPushButton("模板: Kolors国潮")
         self.img_preset_buttons = {
+            "flux2_klein": p0,
+            "qwen_image_21": pq,
             "z_image_turbo": p1,
             "realvisxl": p2,
             "animagine4": p3,
-            "flux_schnell": p4,
             "kolors": p5,
         }
+        p0.clicked.connect(
+            lambda: self._fill_img_preset(
+                "flux2_klein",
+                "极简京都秋日旅行海报，清晨薄雾中的朱红鸟居与石板路，落叶飘散在暖金色晨光里，商业摄影级光影与细腻材质，85mm 浅景深",
+                "",
+            )
+        )
+        pq.clicked.connect(
+            lambda: self._fill_img_preset(
+                "qwen_image_21",
+                "新中式植物志展陈海报，深绿釉色陶瓷花瓶插着几枝带露水的白色玉兰花，柔和自然侧光，顶部精致宋体大字「春山玉兰」，底部小字「2026 东方美学特展」，构图高级克制",
+                "",
+            )
+        )
         p1.clicked.connect(
             lambda: self._fill_img_preset(
                 "z_image_turbo",
@@ -1063,13 +1163,6 @@ class EasyColabT4Desktop(QMainWindow):
                 "lowres, bad anatomy, bad hands, worst quality, blurry",
             )
         )
-        p4.clicked.connect(
-            lambda: self._fill_img_preset(
-                "flux_schnell",
-                "Cinematic macro photography of a crystal glass mechanical watch resting on dark volcanic moss, dramatic studio rim light, razor sharp focus, 8k editorial commercial shoot",
-                "",
-            )
-        )
         p5.clicked.connect(
             lambda: self._fill_img_preset(
                 "kolors",
@@ -1077,15 +1170,12 @@ class EasyColabT4Desktop(QMainWindow):
                 "模糊，低画质，畸形手指，水印",
             )
         )
-        preset_row.addWidget(p1)
-        preset_row.addWidget(p2)
-        preset_row.addWidget(p3)
-        preset_row.addWidget(p4)
-        preset_row.addWidget(p5)
+        for pb in (p0, pq, p1, p2, p3, p5):
+            preset_row.addWidget(pb)
         lay.addLayout(preset_row)
 
         self.img_prompt = QTextEdit()
-        self.img_prompt.setPlaceholderText("输入画面提示词（Z-Image-Turbo 直接写中文和海报文字即可）...")
+        self.img_prompt.setPlaceholderText("输入画面提示词（FLUX.2 Klein / Qwen-Image 2.1 / Z-Image 直接写中文即可）...")
         self.img_prompt.setMaximumHeight(95)
         self.img_neg = QLineEdit("low quality, blurry, deformed, watermark")
         lay.addWidget(QLabel("画面提示词 (Prompt):"))
@@ -1101,6 +1191,19 @@ class EasyColabT4Desktop(QMainWindow):
         btn_row.addWidget(self.btn_gen_img, stretch=2)
         btn_row.addWidget(self.btn_send_img_i2v, stretch=1)
         lay.addLayout(btn_row)
+
+        prog_row = QHBoxLayout()
+        self.img_progress_bar = QProgressBar()
+        self.img_progress_bar.setRange(0, 100)
+        self.img_progress_bar.setValue(0)
+        self.img_progress_bar.setMaximumHeight(16)
+        self.img_progress_bar.setVisible(False)
+        self.img_progress_lbl = QLabel("")
+        self.img_progress_lbl.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        self.img_progress_lbl.setVisible(False)
+        prog_row.addWidget(self.img_progress_bar, stretch=1)
+        prog_row.addWidget(self.img_progress_lbl, stretch=2)
+        lay.addLayout(prog_row)
 
         self.img_preview = QLabel("生成后的图片将在此高清预览并自动保存到本机")
         self.img_preview.setAlignment(Qt.AlignCenter)
@@ -1866,29 +1969,39 @@ class EasyColabT4Desktop(QMainWindow):
             "                pass",
             "        threading.Thread(target=_send, daemon=True).start()",
             "",
-            "def _dl_bin(urls, dst, min_bytes=1_000_000):",
+            "def _dl_bin(urls, dst, min_bytes=1_000_000, max_bytes=120_000_000):",
             "    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)",
+            "    _part = dst + '.part'",
             "    _ua = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36'",
             "    for _u in urls:",
             "        try:",
+            "            if os.path.exists(_part): os.remove(_part)",
             "            _req = urllib.request.Request(_u, headers={'User-Agent': _ua})",
-            "            with urllib.request.urlopen(_req, timeout=6) as _resp, open(dst, 'wb') as _out:",
-            "                shutil.copyfileobj(_resp, _out, 65536)",
-            "            if os.path.isfile(dst) and os.path.getsize(dst) >= min_bytes:",
+            "            with urllib.request.urlopen(_req, timeout=8) as _resp, open(_part, 'wb') as _out:",
+            "                _got = 0",
+            "                while True:",
+            "                    _chunk = _resp.read(65536)",
+            "                    if not _chunk: break",
+            "                    _got += len(_chunk)",
+            "                    if _got > max_bytes: raise ValueError('binary too large')",
+            "                    _out.write(_chunk)",
+            "            if os.path.isfile(_part) and min_bytes <= os.path.getsize(_part) <= max_bytes:",
+            "                os.replace(_part, dst)",
             "                os.chmod(dst, os.stat(dst).st_mode | stat.S_IEXEC)",
             "                return True",
             "        except Exception as _e:",
-            "            if os.path.exists(dst): os.remove(dst)",
+            "            if os.path.exists(_part): os.remove(_part)",
             "            if '403' in str(_e) or 'Forbidden' in str(_e):",
             "                continue",
             "            try:",
-            "                _cr = subprocess.run(['curl', '-fsSL', '--connect-timeout', '4', '--max-time', '10', '-A', _ua, '-o', dst, _u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
-            "                if _cr.returncode == 0 and os.path.isfile(dst) and os.path.getsize(dst) >= min_bytes:",
+            "                _cr = subprocess.run(['curl', '-fsSL', '--connect-timeout', '4', '--max-time', '15', '-A', _ua, '-o', _part, _u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+            "                if _cr.returncode == 0 and os.path.isfile(_part) and min_bytes <= os.path.getsize(_part) <= max_bytes:",
+            "                    os.replace(_part, dst)",
             "                    os.chmod(dst, os.stat(dst).st_mode | stat.S_IEXEC)",
             "                    return True",
             "            except Exception:",
             "                pass",
-            "            if os.path.exists(dst): os.remove(dst)",
+            "            if os.path.exists(_part): os.remove(_part)",
             "    return False",
             "",
             "os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')",
@@ -1937,7 +2050,7 @@ class EasyColabT4Desktop(QMainWindow):
             "    _PY_RUN = sys.executable",
             "",
             "_mod_pkgs = [",
-            "    ('diffusers', 'diffusers>=0.33.0'),",
+            "    ('diffusers', 'diffusers>=0.41.0'),",
             "    ('transformers', 'transformers'),",
             "    ('accelerate', 'accelerate'),",
             "    ('huggingface_hub', 'huggingface_hub'),",
@@ -1953,7 +2066,15 @@ class EasyColabT4Desktop(QMainWindow):
             "]",
             "if (not _is_rocm) and _vram_gb < 46:",
             "    _mod_pkgs += [('bitsandbytes', 'bitsandbytes'), ('sdnq', 'sdnq')]",
-            "_chk_code = 'import json, importlib.util; mods=' + json.dumps([m for m, _ in _mod_pkgs]) + '; print(json.dumps([m for m in mods if importlib.util.find_spec(m) is None]))'",
+            "_chk_code = (",
+            "    'import json, re, importlib.util, importlib.metadata as im; '",
+            "    'mods=' + json.dumps([m for m, _ in _mod_pkgs]) + '; '",
+            "    'miss=[m for m in mods if importlib.util.find_spec(m) is None]; '",
+            "    'dv=(im.version(\"diffusers\") if \"diffusers\" not in miss else \"0.0.0\"); '",
+            "    'vt=tuple(int(x) for x in re.findall(\"[0-9]+\", dv)[:3]); '",
+            "    'miss = miss + ([\"diffusers\"] if (\"diffusers\" not in miss and vt < (0, 41, 0)) else []); '",
+            "    'print(json.dumps(miss))'",
+            ")",
             "_missing_mods = []",
             "try:",
             "    _cr = subprocess.run([_PY_RUN, '-c', _chk_code], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)",
@@ -1995,14 +2116,14 @@ class EasyColabT4Desktop(QMainWindow):
             "_RC_BIN = os.path.expanduser('~/.local/bin/rc-tunnel')",
             "_use_rc = os.path.exists(_RC_INSTALL) or os.path.isfile(_RC_BIN)",
             "_url_re = re.compile(r'https://[a-zA-Z0-9.-]+\\.(?:radeon\\.firstdg\\.ai|trycloudflare\\.com|gradio\\.live)')",
-            "_sent_url = False",
-            "def _emit_if_url(_txt):",
+            "_sent_url = ''",
+            "def _emit_if_url(_txt, force=False):",
             "    global _sent_url",
-            "    if not _sent_url:",
-            "        _m = _url_re.search(_txt)",
-            "        if _m:",
-            "            _u = _m.group(0)",
-            "            _sent_url = True",
+            "    _m = _url_re.search(_txt)",
+            "    if _m:",
+            "        _u = _m.group(0)",
+            "        if force or (_u != _sent_url):",
+            "            _sent_url = _u",
             "            _push_beacon(f'WAKE_LOG: 🎉 公网链接已就绪：{_u}', url=_u)",
             "            print('\\n' + '=' * 72 + f'\\n🎉 公网直连地址（已同步回传，也可直接复制）：\\n👉 {_u}\\n' + '=' * 72 + '\\n', flush=True)",
             "",
@@ -2029,7 +2150,23 @@ class EasyColabT4Desktop(QMainWindow):
             "        time.sleep(0.5)",
             "    _ex = subprocess.run([_RC_BIN, 'expose', '--port', str(_PORT)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
             "    print(_ex.stdout, flush=True)",
-            "    _emit_if_url(_ex.stdout)",
+            "    _emit_if_url(_ex.stdout, force=True)",
+            "    def _rc_watchdog():",
+            "        _backoff = 3.0",
+            "        while _ap.poll() is None:",
+            "            time.sleep(20)",
+            "            if _ap.poll() is not None: break",
+            "            _st = subprocess.run([_RC_BIN, 'status'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "            if _st.returncode != 0 or ('running' not in _st.stdout.lower() and 'radeon.firstdg.ai' not in _st.stdout.lower()):",
+            "                print(f'⚠️ 检测到 rc-tunnel 离线，{_backoff:.0f}s 后自动拉起自愈...', flush=True)",
+            "                time.sleep(_backoff)",
+            "                _re = subprocess.run([_RC_BIN, 'expose', '--port', str(_PORT)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "                print(_re.stdout, flush=True)",
+            "                _emit_if_url(_re.stdout, force=True)",
+            "                _backoff = min(30.0, _backoff * 2)",
+            "            else:",
+            "                _backoff = 3.0",
+            "    threading.Thread(target=_rc_watchdog, daemon=True).start()",
             "    _ap.wait()",
             "    subprocess.run([_RC_BIN, 'stop'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)",
             "else:",
@@ -2086,9 +2223,10 @@ class EasyColabT4Desktop(QMainWindow):
             "    if not (os.path.isfile(_cf_exec) and os.path.getsize(_cf_exec) > 5_000_000):",
             "        _push_beacon('WAKE_LOG: 🌐 正在检测 cloudflared 通道（6秒超时自动切 gradio.live）...')",
             "        _dl_bin([",
-            "            'https://gh-proxy.com/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',",
-            "            'https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',",
-            "        ], _cf_exec, min_bytes=5_000_000)",
+            "            'https://gh-proxy.com/https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64',",
+            "            'https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64',",
+            "            'https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64',",
+            "        ], _cf_exec, min_bytes=10_000_000)",
             "    _use_cf = False",
             "    if os.path.isfile(_cf_exec) and os.path.getsize(_cf_exec) > 5_000_000:",
             "        try:",
@@ -2124,22 +2262,32 @@ class EasyColabT4Desktop(QMainWindow):
             "            time.sleep(0.5)",
             "        _cp = None",
             "        if use_cf_flag:",
-            "            _cp = subprocess.Popen([_cf_bin, 'tunnel', '--url', f'http://127.0.0.1:{_PORT}', '--no-autoupdate'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')",
-            "            _cf_t0 = time.time()",
-            "            for _l in _cp.stdout:",
-            "                if 'trycloudflare.com' in _l or 'ERR' in _l:",
-            "                    print(_l.strip(), flush=True)",
-            "                _emit_if_url(_l)",
-            "                if (not _sent_url) and (time.time() - _cf_t0 > 25):",
-            "                    print('⚠️ cloudflared 25秒未返回公网地址，自动切换 gradio.live 隧道...', flush=True)",
-            "                    _cp.terminate(); _ap.terminate()",
+            "            _backoff = 2.0",
+            "            _ever_got = False",
+            "            while _ap.poll() is None:",
+            "                _cp = subprocess.Popen([_cf_bin, 'tunnel', '--url', f'http://127.0.0.1:{_PORT}', '--no-autoupdate'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')",
+            "                _cf_t0 = time.time()",
+            "                _got_this = False",
+            "                for _l in _cp.stdout:",
+            "                    if 'trycloudflare.com' in _l or 'ERR' in _l:",
+            "                        print(_l.strip(), flush=True)",
+            "                    if _url_re.search(_l):",
+            "                        _got_this = True; _ever_got = True; _backoff = 2.0",
+            "                        _emit_if_url(_l, force=True)",
+            "                    if (not _got_this) and (not _ever_got) and (time.time() - _cf_t0 > 25):",
+            "                        print('⚠️ cloudflared 25秒未返回公网地址，自动切换 gradio.live 隧道...', flush=True)",
+            "                        _cp.terminate(); _ap.terminate()",
+            "                        return False",
+            "                    if _ap.poll() is not None:",
+            "                        return True",
+            "                if not _ever_got:",
+            "                    print('⚠️ cloudflared 隧道意外退出，自动切换 gradio.live 隧道...', flush=True)",
+            "                    _ap.terminate()",
             "                    return False",
-            "                if _ap.poll() is not None:",
-            "                    return True",
-            "            if not _sent_url:",
-            "                print('⚠️ cloudflared 隧道意外退出，自动切换 gradio.live 隧道...', flush=True)",
-            "                _ap.terminate()",
-            "                return False",
+            "                if _ap.poll() is None:",
+            "                    print(f'⚠️ cloudflared 隧道断开，{_backoff:.0f}s 后指数退避自愈重连...', flush=True)",
+            "                    time.sleep(_backoff)",
+            "                    _backoff = min(30.0, _backoff * 2)",
             "        _ap.wait()",
             "        if _cp and _cp.poll() is None:",
             "            _cp.terminate()",
@@ -2652,6 +2800,7 @@ class EasyColabT4Desktop(QMainWindow):
             self.hist_list.addItem(item)
 
     def closeEvent(self, event):
+        self._stop_img_progress_stream()
         for w in list(self.active_workers):
             if w.isRunning():
                 w.quit()
@@ -2997,10 +3146,31 @@ class EasyColabT4Desktop(QMainWindow):
         self._launch_worker(w)
 
     # --- 生图 ---
+    def _stop_img_progress_stream(self):
+        pw = getattr(self, "_img_progress_worker", None)
+        if pw is not None:
+            pw.stop()
+            self._img_progress_worker = None
+
+    def _on_img_progress_event(self, snap: dict):
+        if not isinstance(snap, dict):
+            return
+        pct = int(snap.get("percent") or 0)
+        detail = (snap.get("detail") or "").strip()
+        elapsed = snap.get("elapsed_sec")
+        if detail:
+            suffix = f" · {elapsed:.0f}s" if isinstance(elapsed, (int, float)) and elapsed > 0 else ""
+            self.img_progress_lbl.setText(f"{detail}{suffix}")
+            self._img_last_detail = detail
+        self.img_progress_bar.setValue(max(0, min(100, pct)))
+
     def _stop_img_busy_timer(self):
         t = getattr(self, "_img_busy_timer", None)
         if t is not None:
             t.stop()
+        self._stop_img_progress_stream()
+        self.img_progress_bar.setVisible(False)
+        self.img_progress_lbl.setVisible(False)
         self.btn_gen_img.setText("✨ 一键生成图片")
         self.btn_gen_img.setEnabled(True)
 
@@ -3013,30 +3183,79 @@ class EasyColabT4Desktop(QMainWindow):
             return
         self.btn_gen_img.setEnabled(False)
         self._img_t0 = time.time()
-        self.btn_gen_img.setText("⏳ 云端加载/生图中 (0s，首次下模型约 2~8 分钟)...")
+        self._img_last_detail = ""
+        self.img_progress_bar.setValue(3)
+        self.img_progress_bar.setVisible(True)
+        self.img_progress_lbl.setText("正在连接云端并准备推理...")
+        self.img_progress_lbl.setVisible(True)
+        self.btn_gen_img.setText("⏳ 云端加载/生图中 (0s)...")
         if getattr(self, "_img_busy_timer", None) is None:
             self._img_busy_timer = QTimer(self)
             self._img_busy_timer.setInterval(1000)
-            self._img_busy_timer.timeout.connect(
-                lambda: self.btn_gen_img.setText(
-                    f"⏳ 云端加载/生图中 ({int(time.time() - self._img_t0)}s，首次下模型约 2~8 分钟)..."
-                )
-            )
-        self._img_busy_timer.start()
-        self.log(f"🎨 开始生图：{self.img_model.currentText()}（若首次使用该模型需先下载权重，请耐心等待）...")
 
-        args = (
-            self.img_model.currentData() or self.img_model.currentText(),
-            prompt,
-            self.img_neg.text().strip(),
-            self.img_ratio.currentText(),
-            int(self.img_steps.value()),
-            float(self.img_cfg.value()),
-            42,
-            bool(self.img_rand.isChecked()),
-        )
+            def _tick_btn():
+                sec = int(time.time() - self._img_t0)
+                det = getattr(self, "_img_last_detail", "")
+                if det:
+                    self.btn_gen_img.setText(f"⏳ {det[:28]} ({sec}s)")
+                else:
+                    self.btn_gen_img.setText(f"⏳ 云端加载/生图中 ({sec}s，首次下模型约 2~8 分钟)...")
+
+            self._img_busy_timer.timeout.connect(_tick_btn)
+        self._img_busy_timer.start()
+
+        base_url = (self.gradio_url or self.url_input.text().strip()).rstrip("/")
+        if base_url.startswith("http"):
+            self._stop_img_progress_stream()
+            pw = ProgressStreamWorker(base_url)
+            pw.progress_update.connect(self._on_img_progress_event)
+            self._img_progress_worker = pw
+            self._launch_worker(pw)
+
+        self.log(f"🎨 开始生图：{self.img_model.currentText()}（实时进度已开启）...")
+
+        model_key = self.img_model.currentData() or self.img_model.currentText()
+        neg_txt = self.img_neg.text().strip()
+        ratio_txt = self.img_ratio.currentText()
+        steps_val = int(self.img_steps.value())
+        cfg_val = float(self.img_cfg.value())
+        rand_val = bool(self.img_rand.isChecked())
+        args = (model_key, prompt, neg_txt, ratio_txt, steps_val, cfg_val, 42, rand_val)
 
         def _task():
+            # 优先走原生 /ec/generate_image HTTP 接口（避开 Gradio 队列偶发 404）；旧版服务端自动回退 gradio_client
+            if base_url.startswith("http"):
+                try:
+                    import requests
+
+                    resp = requests.post(
+                        f"{base_url}/ec/generate_image",
+                        json={
+                            "model_label": model_key,
+                            "prompt": prompt,
+                            "neg_prompt": neg_txt,
+                            "ratio_label": ratio_txt,
+                            "steps": steps_val,
+                            "cfg_scale": cfg_val,
+                            "seed": 42,
+                            "randomize_seed": rand_val,
+                        },
+                        timeout=1800,
+                    )
+                    if resp.status_code == 200:
+                        j = resp.json()
+                        if j.get("ok") and j.get("artifact_url"):
+                            art_url = f"{base_url}{j['artifact_url']}"
+                            saved = copy_gradio_file(art_url, LOCAL_IMG_DIR, "img", ".png")
+                            return saved, j.get("log") or "✅ 生图完成！"
+                    elif resp.status_code not in (404, 405):
+                        j = resp.json() if "json" in (resp.headers.get("content-type") or "") else {}
+                        raise RuntimeError(j.get("error") or f"HTTP {resp.status_code}: {resp.text[:400]}")
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+
             out_img, log_txt, seed, _ = self.client.predict(*args, api_name="/generate_image")
             saved = copy_gradio_file(out_img, LOCAL_IMG_DIR, "img", ".png")
             return saved, log_txt
