@@ -489,20 +489,34 @@ def cmd_wake_t4(app_py_path: str):
             print("WAKE_LOG: ✅ 成功分配 T4 云端虚拟机！正在等待容器内核就绪...", flush=True)
             _wait_for_runtime_ready(target_session, timeout_s=45)
 
-        print("WAKE_LOG: 📤 正在上传 EasyColab-T4 Studio 服务端 (easycolab_t4_app.py)...", flush=True)
-        contents = ContentsClient(target_session)
-        for attempt in range(4):
-            try:
-                contents.upload(app_py_path, "content/easycolab_t4_app.py")
-                break
-            except Exception as up_err:
-                if attempt == 3:
-                    raise up_err
-                time.sleep(2.0)
+        print("WAKE_LOG: 📤 正在同步 EasyColab v2 云端多模块引擎包...", flush=True)
+        _root_cand = Path(app_py_path).resolve().parent if app_py_path else Path(__file__).resolve().parent
+        if str(_root_cand) not in sys.path:
+            sys.path.insert(0, str(_root_cand))
+        from easycolab.providers.bundler import build_package_bundle
 
-        print("WAKE_LOG: ⚙️ 正在云端安装 T4 引擎依赖并启动 Gradio 隧道（首次约需 1~2 分钟）...", flush=True)
-        boot_code = r"""
-import os, re, sys, time, subprocess
+        bundle_b64, bundle_sha = build_package_bundle(_root_cand)
+
+        print("WAKE_LOG: ⚙️ 正在云端展开 v2 引擎、检查依赖并启动 HTTP+SSE 隧道（首次约需 1~2 分钟）...", flush=True)
+        boot_code = (
+            f"_BUNDLE_B64 = {bundle_b64!r}\n"
+            f"_BUNDLE_SHA = {bundle_sha!r}\n"
+            r"""
+import base64, json, os, re, sys, time, zlib, subprocess
+
+_WS = "/content"
+os.makedirs(_WS, exist_ok=True)
+_sha_file = os.path.join(_WS, ".ec_bundle_sha")
+_need_extract = (not os.path.isfile(_sha_file)) or (open(_sha_file, "r", encoding="utf-8").read().strip() != _BUNDLE_SHA)
+if _need_extract:
+    _files = json.loads(zlib.decompress(base64.b64decode(_BUNDLE_B64)).decode("utf-8"))
+    for _rel, _txt in _files.items():
+        _dst = os.path.join(_WS, _rel)
+        os.makedirs(os.path.dirname(_dst), exist_ok=True)
+        with open(_dst, "w", encoding="utf-8") as _f:
+            _f.write(_txt)
+    with open(_sha_file, "w", encoding="utf-8") as _sf:
+        _sf.write(_BUNDLE_SHA)
 
 subprocess.run(["apt-get", "-qq", "-y", "install", "ffmpeg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
@@ -513,9 +527,16 @@ for mod in ("diffusers", "bitsandbytes", "sdnq", "edge_tts", "gradio", "hf_trans
     except ImportError:
         need_install = True
         break
+if not need_install:
+    try:
+        import diffusers as _df
+        if not (hasattr(_df, "Flux2KleinPipeline") and hasattr(_df, "SanaSprintPipeline") and hasattr(_df, "ZImagePipeline")):
+            need_install = True
+    except Exception:
+        need_install = True
 
 if need_install:
-    print("WAKE_LOG: 📦 正在安装 diffusers / bitsandbytes / sdnq / edge-tts / gradio...", flush=True)
+    print("WAKE_LOG: 📦 正在安装 diffusers>=0.41 / bitsandbytes / sdnq / edge-tts / gradio...", flush=True)
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "-q", "-U",
          "git+https://github.com/huggingface/diffusers.git",
@@ -532,8 +553,11 @@ log_path = "/content/easycolab_t4.log"
 if os.path.exists(log_path):
     os.remove(log_path)
 
+_env = os.environ.copy()
+_env["EASYCOLAB_WITH_GRADIO"] = "0"
+_env["EASYCOLAB_GRADIO_TUNNEL"] = "1"
 with open(log_path, "w") as out_f:
-    subprocess.Popen([sys.executable, "-u", "/content/easycolab_t4_app.py"], cwd="/content", stdout=out_f, stderr=subprocess.STDOUT)
+    subprocess.Popen([sys.executable, "-u", "/content/easycolab_t4_app.py"], cwd="/content", env=_env, stdout=out_f, stderr=subprocess.STDOUT)
 
 url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.gradio\.live")
 found_url = None
@@ -552,6 +576,7 @@ else:
     tail = open(log_path, "r", errors="replace").read()[-600:] if os.path.exists(log_path) else "no log"
     print("WAKE_ERROR: 启动超时，日志尾部: " + tail, flush=True)
 """
+        )
         rt = ColabRuntime(
             target_session.url,
             target_session.token,
