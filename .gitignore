@@ -30,6 +30,7 @@ token.json
 pkce_verifier.txt
 sessions.json
 settings.json
+relay_config.json
 
 # Local logs, generated media & temp probes
 logs/

@@ -336,21 +336,24 @@ def cmd_kernel_status(slug: str) -> None:
         print(json.dumps({"ok": False, **data}, ensure_ascii=False))
 
 
-def _create_beacon() -> Tuple[str, str]:
-    """委托 easycolab.providers.relay 统一创建多通道回传信标。"""
-    ch = create_relay_channel(prefix="ec_")
-    return ch.beacon_url, ch.channel_id
+def _create_relay() -> RelayChannel:
+    """委托 easycolab.providers.relay 统一创建 Cloudflare Worker + GitHub Gist 双主通道回传信标。"""
+    return create_relay_channel(prefix="ec_", reset_url=True, app_dir=APP_DIR)
 
 
-def _build_kaggle_push_script(app_py_path: str, beacon_url: str, ppng_ch: str) -> str:
+def _build_kaggle_push_script(app_py_path: str, relay_ch: RelayChannel) -> str:
     """委托 easycolab.providers.bundler 单一真源生成 Kaggle v2 启动脚本。"""
     repo_root = Path(app_py_path).resolve().parent if app_py_path else APP_DIR
     if not (repo_root / "easycolab").is_dir():
         repo_root = RESOURCE_DIR if (RESOURCE_DIR / "easycolab").is_dir() else APP_DIR
     return build_cloud_launcher(
         "kaggle",
-        beacon_url=beacon_url,
-        ppng_ch=ppng_ch,
+        beacon_url=relay_ch.beacon_url,
+        ppng_ch=relay_ch.channel_id,
+        cf_worker_url=relay_ch.cf_worker_url,
+        cf_worker_token=relay_ch.cf_worker_token,
+        gist_id=relay_ch.gist_id,
+        github_token=relay_ch.github_token,
         repo_root=repo_root,
     )
 
@@ -389,9 +392,13 @@ def cmd_wake_kaggle(
     else:
         print(f"WAKE_LOG: 🔑 已就绪 Kaggle 账号 `{username}`，正在同步双卡 T4×2 服务端...", flush=True)
 
-    beacon_url, ppng_ch = _create_beacon()
-    if not beacon_url:
-        print("WAKE_LOG: ⚠️ 主回传信标创建受限，将使用备用 ppng 通道监听链接。", flush=True)
+    relay_ch = _create_relay()
+    _chs = []
+    if relay_ch.cf_worker_url and relay_ch.cf_worker_token:
+        _chs.append("Cloudflare Worker+KV")
+    if relay_ch.gist_id and relay_ch.github_token:
+        _chs.append("GitHub Private Gist")
+    print(f"WAKE_LOG: 📡 已激活专属回传通道：{' + '.join(_chs) if _chs else '公共中继 (cl1p/ppng/ntfy)'}", flush=True)
 
     api = _get_authed_kaggle_api(auth_type, username, secret, token_path)
     active_slug = slug_name
@@ -399,7 +406,7 @@ def cmd_wake_kaggle(
 
     with tempfile.TemporaryDirectory(prefix="easycolab_kaggle_") as tmpdir:
         runner_nb_path = Path(tmpdir) / "easycolab_kaggle_runner.ipynb"
-        script_lines = _build_kaggle_push_script(app_py_path, beacon_url, ppng_ch).splitlines(keepends=True)
+        script_lines = _build_kaggle_push_script(app_py_path, relay_ch).splitlines(keepends=True)
         nb_obj = {
             "nbformat": 4,
             "nbformat_minor": 0,
@@ -468,8 +475,7 @@ def cmd_wake_kaggle(
     else:
         print("WAKE_LOG: ☁️ 已提交 Kaggle 后台批处理队列，正在等待分配 GPU...", flush=True)
 
-    # 统一使用 easycolab.providers.relay (api.cl1p.net 主通道 + 自动重连 ppng.io + ntfy.sh)
-    relay_ch = RelayChannel(beacon_url=beacon_url, channel_id=ppng_ch)
+    # 统一使用 easycolab.providers.relay (Cloudflare Worker+KV + GitHub Private Gist 双主通道)
     if is_interactive:
         res = wait_for_relay_url(
             relay_ch,

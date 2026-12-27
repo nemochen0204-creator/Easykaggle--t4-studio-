@@ -86,6 +86,11 @@ def test_relay_url_extraction():
     assert infer_node_from_url("https://rc-12ab34.radeon.firstdg.ai") == "amd_radeon"
     assert infer_node_from_url("https://abc.gradio.live") is None
 
+    # Default template launchers must never embed local private relay secrets
+    code = build_cloud_launcher("kaggle", repo_root=REPO_ROOT)
+    assert "_CF_TOKEN = ''" in code
+    assert "_GH_TOKEN = ''" in code
+
 
 def test_cloud_launchers_compile_clean_and_bundle_runs_isolated(tmp_path: Path):
     b64_a, sha_a = build_package_bundle(REPO_ROOT)

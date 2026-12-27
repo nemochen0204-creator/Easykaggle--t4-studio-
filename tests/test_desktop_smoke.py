@@ -64,6 +64,12 @@ def test_desktop_window_node_switching_presets_and_settings(tmp_path: Path):
         assert win.img_model.currentData() == "flux2_klein"
         assert win.img_steps.value() == 4
         assert "京都" in win.img_prompt.toPlainText()
+
+        # Verify stale URL is cleared immediately when entering wake/copy waiting state
+        win.url_input.setText("https://expired-old-link.gradio.live")
+        win._prepare_waiting_for_url("Kaggle T4×2")
+        assert win.url_input.text() == ""
+        assert "等待" in win.conn_state_lbl.text()
     finally:
         win.close()
         app.processEvents()

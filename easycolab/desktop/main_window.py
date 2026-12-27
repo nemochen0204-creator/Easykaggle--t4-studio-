@@ -901,7 +901,12 @@ class EasyColabT4Desktop(QMainWindow):
         self._disconnect_client()
         if new_node in ("modelscope", "amd_radeon") and (self.settings.relay_ch or self.settings.relay_beacon_url):
             self._start_relay_listener(
-                RelayChannel(self.settings.relay_beacon_url, self.settings.relay_ch),
+                create_relay_channel(
+                    existing_ch=self.settings.relay_ch,
+                    existing_beacon=self.settings.relay_beacon_url,
+                    reset_url=False,
+                    app_dir=self.paths.app_dir,
+                ),
                 target_node=new_node,
             )
         self.conn_state_lbl.setText(f"⚪ 已切换至 {get_node_profile(new_node).display_name}（请连接服务端）")
@@ -946,8 +951,16 @@ class EasyColabT4Desktop(QMainWindow):
                 self.node_combo.setCurrentIndex(idx)
         self.url_input.setText(u)
         self._save_settings()
-        self.log(f"📋 已从剪贴板自动捕获公网链接并直连：{u}")
-        self.connect_server()
+        self.log(f"📋 已从剪贴板自动捕获公网链接并默认静默直连：{u}")
+        self.connect_server(auto_retry=True)
+
+    def _prepare_waiting_for_url(self, node_label: str) -> None:
+        """Clear stale/expired URL before starting a fresh cloud wake/copy flow so dead links never mislead."""
+        self._disconnect_client()
+        self.url_input.clear()
+        self.url_input.setPlaceholderText("⏳ 等待云端自动回传最新公网地址（收到后默认自动直连）...")
+        self.conn_state_lbl.setText(f"📡 等待 {node_label} 自动回传地址（收到后默认直连，无需点击）")
+        self.conn_state_lbl.setStyleSheet("color: #38bdf8;")
 
     def _auto_probe_startup_url(self) -> None:
         cands: List[str] = []
@@ -970,7 +983,18 @@ class EasyColabT4Desktop(QMainWindow):
             return ""
 
         def _done(url: str) -> None:
-            if not url or self.client is not None:
+            if self.client is not None:
+                return
+            if not url:
+                # Stale saved URL is unreachable -> clear it so an expired link from days ago never misleads.
+                if saved and self.url_input.text().strip().rstrip("/") == saved:
+                    self.url_input.clear()
+                    self.url_input.setPlaceholderText("⏳ 等待云端自动回传最新公网地址（收到后默认自动直连）...")
+                    self.settings.set_node_url(self.settings.active_node, "")
+                    self._save_settings()
+                    self.conn_state_lbl.setText("⚪ 上次保存的地址已过期，已自动清空（唤醒后将自动直连）")
+                    self.conn_state_lbl.setStyleSheet("color: #94a3b8;")
+                    self.log(f"🧹 启动自检发现上次保存的地址已失效，已自动清空：{saved}")
                 return
             self._last_clip_url = url
             inferred = infer_node_from_url(url)
@@ -980,8 +1004,8 @@ class EasyColabT4Desktop(QMainWindow):
                     self.node_combo.setCurrentIndex(idx)
             self.url_input.setText(url)
             self._save_settings()
-            self.log(f"⚡ 启动自检发现云端在线，自动直连：{url}")
-            self.connect_server()
+            self.log(f"⚡ 启动自检发现云端在线，自动静默直连：{url}")
+            self.connect_server(auto_retry=True)
 
         w = CallableWorker(_probe)
         w.succeeded.connect(_done)
@@ -992,10 +1016,25 @@ class EasyColabT4Desktop(QMainWindow):
     # ------------------------------------------------------------------
     def copy_kaggle_launcher_cell(self) -> None:
         try:
-            code = build_cloud_launcher("kaggle", repo_root=self.paths.app_dir)
+            ch = create_relay_channel(prefix="ec_", reset_url=True, app_dir=self.paths.app_dir)
+            self.settings.relay_ch = ch.channel_id
+            self.settings.relay_beacon_url = ch.beacon_url
+            self._save_settings()
+            self._prepare_waiting_for_url("Kaggle T4×2")
+            code = build_cloud_launcher(
+                "kaggle",
+                beacon_url=ch.beacon_url,
+                ppng_ch=ch.channel_id,
+                cf_worker_url=ch.cf_worker_url,
+                cf_worker_token=ch.cf_worker_token,
+                gist_id=ch.gist_id,
+                github_token=ch.github_token,
+                repo_root=self.paths.app_dir,
+            )
             QApplication.clipboard().setText(code)
-            self.log("📋 已复制 Kaggle T4×2 v2 一键启动 Cell 到剪贴板。")
-            QMessageBox.information(self, "已复制启动代码", "已将 Kaggle v2 单源一键启动代码复制到剪贴板！在 Kaggle 新建 Cell 粘贴运行即可。")
+            self._start_relay_listener(ch, target_node="kaggle")
+            self.log("📋 已复制 Kaggle T4×2 v2 一键启动 Cell（含 Cloudflare Worker + GitHub Gist 专属回传，收到后默认自动直连）。")
+            QMessageBox.information(self, "已复制启动代码（自动监听中）", "已将 Kaggle v2 一键启动代码复制到剪贴板！\n在 Kaggle 粘贴运行后，最新公网地址会自动回传并静默直连，无需手动点击。")
         except Exception as e:
             QMessageBox.warning(self, "生成启动代码失败", str(e))
 
@@ -1005,21 +1044,32 @@ class EasyColabT4Desktop(QMainWindow):
                 existing_ch=self.settings.relay_ch,
                 existing_beacon=self.settings.relay_beacon_url,
                 reset_url=True,
+                app_dir=self.paths.app_dir,
             )
             self.settings.relay_ch = ch.channel_id
             self.settings.relay_beacon_url = ch.beacon_url
             self._save_settings()
+            plat = get_node_profile(node_id).display_name
+            self._prepare_waiting_for_url(plat)
 
-            code = build_cloud_launcher(node_id, beacon_url=ch.beacon_url, ppng_ch=ch.channel_id, repo_root=self.paths.app_dir)
+            code = build_cloud_launcher(
+                node_id,
+                beacon_url=ch.beacon_url,
+                ppng_ch=ch.channel_id,
+                cf_worker_url=ch.cf_worker_url,
+                cf_worker_token=ch.cf_worker_token,
+                gist_id=ch.gist_id,
+                github_token=ch.github_token,
+                repo_root=self.paths.app_dir,
+            )
             text = build_terminal_oneline(code) if terminal else code
             QApplication.clipboard().setText(text)
-            plat = get_node_profile(node_id).display_name
-            self.log(f"📋 已复制 {plat} {'Terminal 一行命令' if terminal else '一键启动 Cell'}（v2 免 Gradio 极速版），并已开启多通道回传监听。")
+            self.log(f"📋 已复制 {plat} {'Terminal 一行命令' if terminal else '一键启动 Cell'}（Cloudflare Worker + Gist 双通道回传，收到后默认自动直连）。")
             self._start_relay_listener(ch, target_node=node_id)
             QMessageBox.information(
                 self,
                 "已复制 v2 启动代码（自动监听中）",
-                f"已复制 {plat} 启动代码并开启多通道监听（Beacon + ppng + ntfy + 剪贴板）。\n运行后桌面端会自动捕获公网地址并直连！",
+                f"已复制 {plat} 启动代码并开启 Cloudflare Worker + GitHub Gist 专属回传。\n运行后最新公网地址将自动捕获并静默直连，无需手动点击！",
             )
         except Exception as e:
             QMessageBox.warning(self, "生成启动代码失败", str(e))
@@ -1027,9 +1077,13 @@ class EasyColabT4Desktop(QMainWindow):
     def _start_relay_listener(self, ch: RelayChannel, *, target_node: str) -> None:
         self._ms_listen_token += 1
         my_tok = self._ms_listen_token
-        lbl = self.amd_status_lbl if target_node == "amd_radeon" else self.ms_status_lbl
-        plat = "AMD Radeon Cloud" if target_node == "amd_radeon" else "魔搭"
-        lbl.setText(f"📡 正在多通道监听 {plat} 回传公网链接...")
+        if target_node == "amd_radeon":
+            lbl, plat = self.amd_status_lbl, "AMD Radeon Cloud"
+        elif target_node == "kaggle":
+            lbl, plat = self.kaggle_auth_lbl, "Kaggle T4×2"
+        else:
+            lbl, plat = self.ms_status_lbl, "魔搭"
+        lbl.setText(f"📡 正在通过 Cloudflare Worker + Gist 监听 {plat} 回传...")
         lbl.setStyleSheet("color: #38bdf8; font-size: 12px;")
 
         w = CallableWorker(
@@ -1045,17 +1099,18 @@ class EasyColabT4Desktop(QMainWindow):
             if res.get("cancelled"):
                 return
             u = (res.get("url") or "").strip()
+            src = str(res.get("source") or "relay")
             if u.startswith("http"):
-                lbl.setText(f"🟢 已自动捕获 {plat} 链接：{u}")
+                lbl.setText(f"🟢 已自动捕获 {plat} 链接 [{src}]：{u}")
                 lbl.setStyleSheet("color: #22c55e; font-size: 12px;")
                 self.settings.set_node_url(target_node, u)
                 self._save_settings()
                 if self.settings.active_node == target_node:
                     self.url_input.setText(u)
-                    self.log(f"🎉 已自动收到 {plat} 公网地址并直连：{u}")
-                    self.connect_server()
+                    self.log(f"🎉 已通过 [{src}] 自动收到 {plat} 公网地址并默认静默直连：{u}")
+                    self.connect_server(auto_retry=True)
             else:
-                lbl.setText("ℹ️ 监听超时，可直接复制终端打印的公网链接（剪贴板将自动捕获）")
+                lbl.setText("ℹ️ 监听超时，可直接复制终端打印的公网链接（剪贴板将自动捕获并直连）")
                 lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
 
         w.succeeded.connect(_done)
@@ -1065,19 +1120,34 @@ class EasyColabT4Desktop(QMainWindow):
     # ------------------------------------------------------------------
     # Server Connection, Health, Logs, VRAM, Idle Watchdog & Shutdown
     # ------------------------------------------------------------------
-    def connect_server(self) -> None:
+    def connect_server(self, *, auto_retry: bool = False) -> None:
         url = self.url_input.text().strip()
         if not url.startswith("http"):
-            QMessageBox.warning(self, "地址无效", "请输入有效的云端公网或本地 URL！")
+            if not auto_retry:
+                QMessageBox.warning(self, "地址无效", "请输入有效的云端公网或本地 URL！")
             return
         self._save_settings()
         self.btn_connect.setEnabled(False)
-        self.conn_state_lbl.setText("⏳ 正在探测云端引擎 (HTTP/SSE v2)...")
+        self.conn_state_lbl.setText(
+            "⏳ 收到最新地址，正在静默自动直连（隧道预热重试中）..." if auto_retry else "⏳ 正在探测云端引擎 (HTTP/SSE v2)..."
+        )
+        self.conn_state_lbl.setStyleSheet("color: #38bdf8;")
 
         def _do():
-            cli = EasyColabClient(url)
-            health = cli.connect()
-            return cli, health
+            attempts = 5 if auto_retry else 1
+            last_err: Optional[Exception] = None
+            for i in range(attempts):
+                cli = EasyColabClient(url)
+                try:
+                    health = cli.connect()
+                    return cli, health
+                except Exception as e:
+                    cli.close()
+                    last_err = e
+                    if i + 1 < attempts:
+                        time.sleep(2.5)
+            assert last_err is not None
+            raise last_err
 
         w = CallableWorker(_do)
         w.succeeded.connect(self._on_connect_ok)
@@ -1563,6 +1633,7 @@ class EasyColabT4Desktop(QMainWindow):
 
     def start_wake_t4(self) -> None:
         self.btn_wake_t4.setEnabled(False)
+        self._prepare_waiting_for_url("Google Colab T4")
         self.log("🚀 开始免网页唤醒 Colab T4 并部署 v2 引擎...")
         w = SubprocessStreamWorker(
             ["wake_t4", "--app-py", str(self.paths.resolve_asset("easycolab_t4_app.py"))],
@@ -1600,6 +1671,7 @@ class EasyColabT4Desktop(QMainWindow):
 
     def start_wake_kaggle(self) -> None:
         self.btn_wake_kaggle.setEnabled(False)
+        self._prepare_waiting_for_url("Kaggle T4×2")
         args = ["wake_kaggle", "--app-py", str(self.paths.resolve_asset("easycolab_t4_app.py")), "--mode", "interactive"]
         uname = self._extract_kaggle_username()
         if uname:
@@ -1648,8 +1720,8 @@ class EasyColabT4Desktop(QMainWindow):
         if url.startswith("http"):
             self.url_input.setText(url)
             self._save_settings()
-            self.log(f"✅ 唤醒成功，自动连接：{url}")
-            self.connect_server()
+            self.log(f"✅ 云端公网地址已回传，默认自动静默直连：{url}")
+            self.connect_server(auto_retry=True)
 
 
 def run_desktop_app(argv: Optional[List[str]] = None) -> int:
