@@ -11,7 +11,7 @@ import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -280,11 +280,12 @@ class EasyColabClient:
         task_id = str(submit_j["task_id"])
 
         stop_sse = threading.Event()
+        sse_holder: List[requests.Response] = []
         sse_thread: Optional[threading.Thread] = None
         if on_progress is not None:
             sse_thread = threading.Thread(
                 target=self._consume_sse_loop,
-                args=(stop_sse, on_progress),
+                args=(stop_sse, on_progress, sse_holder),
                 daemon=True,
             )
             sse_thread.start()
@@ -335,30 +336,51 @@ class EasyColabClient:
             raise TimeoutError(f"云端任务等待超时 ({timeout_sec:.0f}s)")
         finally:
             stop_sse.set()
+            for active_resp in list(sse_holder):
+                try:
+                    active_resp.close()
+                except Exception:
+                    pass
             if sse_thread is not None:
-                sse_thread.join(timeout=1.0)
+                sse_thread.join(timeout=0.08)
 
-    def _consume_sse_loop(self, stop_ev: threading.Event, on_progress: Callable[[Dict[str, Any]], None]) -> None:
+    def _consume_sse_loop(
+        self,
+        stop_ev: threading.Event,
+        on_progress: Callable[[Dict[str, Any]], None],
+        holder: Optional[List[requests.Response]] = None,
+    ) -> None:
         url = f"{self.base_url}/ec/events"
         while not stop_ev.is_set():
+            resp: Optional[requests.Response] = None
             try:
-                with requests.get(url, stream=True, timeout=(5, 25)) as resp:
-                    if resp.status_code != 200 or "text/event-stream" not in (resp.headers.get("content-type") or ""):
+                resp = self.session.get(url, stream=True, timeout=(5, 25))
+                if holder is not None:
+                    holder.append(resp)
+                if resp.status_code != 200 or "text/event-stream" not in (resp.headers.get("content-type") or ""):
+                    return
+                for raw in resp.iter_lines(chunk_size=1, decode_unicode=True):
+                    if stop_ev.is_set():
                         return
-                    for raw in resp.iter_lines(chunk_size=1, decode_unicode=True):
-                        if stop_ev.is_set():
-                            return
-                        if not raw or not raw.startswith("data:"):
-                            continue
-                        try:
-                            snap = json.loads(raw[5:].strip())
-                            if isinstance(snap, dict) and ("percent" in snap or "phase" in snap):
-                                on_progress(snap)
-                        except Exception:
-                            pass
+                    if not raw or not raw.startswith("data:"):
+                        continue
+                    try:
+                        snap = json.loads(raw[5:].strip())
+                        if isinstance(snap, dict) and ("percent" in snap or "phase" in snap):
+                            on_progress(snap)
+                    except Exception:
+                        pass
             except Exception:
                 if stop_ev.wait(0.8):
                     return
+            finally:
+                if resp is not None:
+                    if holder is not None and resp in holder:
+                        holder.remove(resp)
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
 
     # ------------------------------------------------------------------
     # High-Level Generation Methods

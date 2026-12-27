@@ -353,7 +353,7 @@ def _build_kaggle_push_script(app_py_path: str, relay_ch: RelayChannel) -> str:
         cf_worker_url=relay_ch.cf_worker_url,
         cf_worker_token=relay_ch.cf_worker_token,
         gist_id=relay_ch.gist_id,
-        github_token=relay_ch.github_token,
+        github_token=relay_ch.cloud_github_token,
         repo_root=repo_root,
     )
 
@@ -396,9 +396,10 @@ def cmd_wake_kaggle(
     _chs = []
     if relay_ch.cf_worker_url and relay_ch.cf_worker_token:
         _chs.append("Cloudflare Worker+KV")
-    if relay_ch.gist_id and relay_ch.github_token:
+    if relay_ch.gist_id and relay_ch.cloud_github_token:
         _chs.append("GitHub Private Gist")
-    print(f"WAKE_LOG: 📡 已激活专属回传通道：{' + '.join(_chs) if _chs else '公共中继 (cl1p/ppng/ntfy)'}", flush=True)
+    _chs.append("cl1p/ppng 独立双备")
+    print(f"WAKE_LOG: 📡 已激活专属回传通道：{' + '.join(_chs)}", flush=True)
 
     api = _get_authed_kaggle_api(auth_type, username, secret, token_path)
     active_slug = slug_name

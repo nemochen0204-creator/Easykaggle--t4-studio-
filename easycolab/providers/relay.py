@@ -1,8 +1,8 @@
 """Unified multi-channel cloud URL relay.
 
 Priority order:
-1. Self-owned Cloudflare Worker + KV (primary: zero third-party quota, timestamp guard, log ring)
-2. Self-owned GitHub Private Gist (mirror: independent domain, channel_id + timestamp guard)
+1. Self-owned Cloudflare Worker + KV (primary: zero third-party quota, isolated relay token, log ring)
+2. Self-owned GitHub Private Gist (mirror: independent domain, channel_id guard; refuses over-privileged CLI OAuth cloud export by default)
 3. Zero-config public fallbacks (api.cl1p.net + auto-reconnecting ppng.io + ntfy.sh)
 """
 
@@ -22,6 +22,7 @@ import requests
 
 CL1P_API_BASE = "https://api.cl1p.net"
 GIST_FILENAME = "easycolab_relay.json"
+CLOCK_SKEW_TOLERANCE_MS = 600_000  # 10 min tolerance against local PC vs cloud VM clock skew
 PUBLIC_URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.(?:radeon\.firstdg\.ai|trycloudflare\.com|gradio\.live)")
 
 
@@ -31,6 +32,7 @@ class RelayConfig:
     cf_worker_token: str = ""
     gist_id: str = ""
     github_token: str = ""
+    allow_cloud_github_token: bool = False
 
     @property
     def has_cf(self) -> bool:
@@ -40,11 +42,22 @@ class RelayConfig:
     def has_gist(self) -> bool:
         return bool(self.gist_id and self.github_token)
 
+    @property
+    def cloud_safe_github_token(self) -> str:
+        """Never export full-account CLI OAuth tokens to third-party cloud VMs unless explicitly allowed."""
+        tok = (self.github_token or "").strip()
+        if not tok:
+            return ""
+        oauth_prefix = "gh" + "o_"
+        if tok.startswith(oauth_prefix) and not self.allow_cloud_github_token:
+            return ""
+        return tok
+
     def summary_labels(self) -> List[str]:
         labels: List[str] = []
         if self.has_cf:
             labels.append("Cloudflare Worker+KV")
-        if self.has_gist:
+        if self.gist_id and self.cloud_safe_github_token:
             labels.append("GitHub Private Gist")
         if not labels:
             labels.append("api.cl1p.net + ppng/ntfy")
@@ -59,6 +72,7 @@ class RelayChannel:
     cf_worker_token: str = ""
     gist_id: str = ""
     github_token: str = ""
+    cloud_github_token: str = ""
     started_at_ms: int = 0
 
 
@@ -92,11 +106,16 @@ def load_relay_config(app_dir: Optional[Path] = None) -> RelayConfig:
     cf_tok = (os.environ.get("EASYCOLAB_CF_RELAY_TOKEN") or file_data.get("cf_worker_token") or "").strip()
     gist_id = (os.environ.get("EASYCOLAB_GIST_ID") or file_data.get("gist_id") or "").strip()
     gh_tok = (os.environ.get("EASYCOLAB_GITHUB_TOKEN") or file_data.get("github_token") or "").strip()
+    allow_cloud_gh = bool(
+        os.environ.get("EASYCOLAB_ALLOW_CLOUD_GH_TOKEN") == "1"
+        or file_data.get("allow_cloud_github_token") is True
+    )
     return RelayConfig(
         cf_worker_url=cf_url,
         cf_worker_token=cf_tok,
         gist_id=gist_id,
         github_token=gh_tok,
+        allow_cloud_github_token=allow_cloud_gh,
     )
 
 
@@ -140,10 +159,14 @@ def create_relay_channel(
     use_local_config: bool = True,
     app_dir: Optional[Path] = None,
 ) -> RelayChannel:
-    """Create a fresh relay channel armed with CF Worker + KV, GitHub Private Gist, and public fallbacks."""
-    ch = (prefix + uuid.uuid4().hex) if reset_url else ((existing_ch or "").strip() or (prefix + uuid.uuid4().hex))
+    """Create or resume a relay channel armed with CF Worker+KV, GitHub Gist, and public fallbacks."""
+    is_fresh = reset_url or not (existing_ch or "").strip()
+    ch = (prefix + uuid.uuid4().hex) if is_fresh else (existing_ch or "").strip()
     beacon = f"{CL1P_API_BASE}/{ch}"
     cfg = load_relay_config(app_dir) if use_local_config else RelayConfig()
+    # When resuming an existing channel_id (e.g. startup or node switch), started_at_ms=0 so URLs
+    # pushed before local listener attached are still accepted immediately.
+    started_ms = int(time.time() * 1000) if is_fresh else 0
     return RelayChannel(
         beacon_url=beacon,
         channel_id=ch,
@@ -151,7 +174,8 @@ def create_relay_channel(
         cf_worker_token=cfg.cf_worker_token,
         gist_id=cfg.gist_id,
         github_token=cfg.github_token,
-        started_at_ms=int(time.time() * 1000),
+        cloud_github_token=cfg.cloud_safe_github_token,
+        started_at_ms=started_ms,
     )
 
 
@@ -189,11 +213,12 @@ def push_to_github_gist(
     timeout: float = 10.0,
 ) -> bool:
     """Mirror a fresh public URL to the private GitHub Gist mailbox with channel_id + timestamp guard."""
-    if not (channel.gist_id and channel.github_token and channel.channel_id and url):
+    tok = channel.cloud_github_token or channel.github_token
+    if not (channel.gist_id and tok and channel.channel_id and url):
         return False
     endpoint = f"https://api.github.com/gists/{channel.gist_id}"
     headers = {
-        "Authorization": f"Bearer {channel.github_token}",
+        "Authorization": f"Bearer {tok}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "EasyColab/2.0",
@@ -218,6 +243,12 @@ def push_to_github_gist(
     return False
 
 
+def _min_acceptable_ts(started_at_ms: int) -> int:
+    if not started_at_ms or started_at_ms <= 0:
+        return 0
+    return max(0, int(started_at_ms) - CLOCK_SKEW_TOLERANCE_MS)
+
+
 def _poll_cf_worker_once(
     channel: RelayChannel,
     *,
@@ -226,7 +257,7 @@ def _poll_cf_worker_once(
 ) -> str:
     if not (channel.cf_worker_url and channel.channel_id):
         return ""
-    since = max(0, int(channel.started_at_ms or 0) - 5000)
+    since = _min_acceptable_ts(channel.started_at_ms)
     endpoint = f"{channel.cf_worker_url.rstrip('/')}/ch/{channel.channel_id}"
     headers = {"User-Agent": "EasyColab/2.0", "Cache-Control": "no-cache"}
     if channel.cf_worker_token:
@@ -256,17 +287,18 @@ def _poll_cf_worker_once(
 
 
 def _poll_github_gist_once(channel: RelayChannel) -> str:
-    if not (channel.gist_id and channel.github_token and channel.channel_id):
+    tok = channel.github_token or channel.cloud_github_token
+    if not (channel.gist_id and tok and channel.channel_id):
         return ""
     endpoint = f"https://api.github.com/gists/{channel.gist_id}"
     headers = {
-        "Authorization": f"Bearer {channel.github_token}",
+        "Authorization": f"Bearer {tok}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "Cache-Control": "no-cache",
         "User-Agent": "EasyColab/2.0",
     }
-    min_ts = max(0, int(channel.started_at_ms or 0) - 5000)
+    min_ts = _min_acceptable_ts(channel.started_at_ms)
     for prx in (None, {"http": "", "https": ""}):
         try:
             r = requests.get(endpoint, headers=headers, timeout=6.0, proxies=prx)
@@ -284,7 +316,7 @@ def _poll_github_gist_once(channel: RelayChannel) -> str:
             if str(payload.get("channel_id") or "").strip() != channel.channel_id:
                 return ""
             ts = int(payload.get("updated_at") or 0)
-            if min_ts and ts < min_ts:
+            if min_ts and ts and ts < min_ts:
                 return ""
             u = str(payload.get("url") or "").strip()
             return u if u.startswith("http") else ""
@@ -326,10 +358,11 @@ def wait_for_relay_url(
     stop_ev = threading.Event()
     deadline = time.time() + float(timeout_sec)
     seen_logs: set = set()
-    has_private_primary = bool(channel.cf_worker_url or (channel.gist_id and channel.github_token))
+    gist_tok = channel.github_token or channel.cloud_github_token
+    has_private_primary = bool(channel.cf_worker_url or (channel.gist_id and gist_tok))
 
-    # Background GitHub Private Gist poller (every 3.5s, strictly guarded by channel_id + started_at_ms)
-    if channel.gist_id and channel.github_token and channel.channel_id:
+    # Background GitHub Private Gist poller (strictly guarded by channel_id)
+    if channel.gist_id and gist_tok and channel.channel_id:
         def _listen_gist() -> None:
             while not stop_ev.is_set() and time.time() < deadline:
                 u = _poll_github_gist_once(channel)
@@ -419,13 +452,13 @@ def wait_for_relay_url(
             if bg_res.get("url"):
                 return {"url": bg_res["url"], "source": bg_res.get("source", "mirror")}
 
-            # Primary 1: Self-owned Cloudflare Worker + KV (~200ms, 100k reads/day free, timestamp guarded)
+            # Primary 1: Self-owned Cloudflare Worker + KV (~200ms, 100k reads/day free)
             if channel.cf_worker_url and channel.channel_id:
                 u_cf = _poll_cf_worker_once(channel, seen_logs=seen_logs, on_log=on_log)
                 if u_cf and _accept(u_cf, trust_fresh=True):
                     return {"url": u_cf, "source": "cloudflare_worker"}
 
-            # Fallback: api.cl1p.net (poll every loop if no private primary, else every 3rd tick as backup)
+            # Independent domain fallback: api.cl1p.net
             if cl1p_url and ((not has_private_primary) or (loop_idx % 3 == 2)):
                 u_cl = _poll_cl1p_once(cl1p_url)
                 if u_cl and _accept(u_cl, trust_fresh=True):

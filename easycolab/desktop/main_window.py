@@ -95,6 +95,8 @@ class EasyColabT4Desktop(QMainWindow):
         self.active_workers: List[QThread] = []
         self._active_task_worker: Optional[TaskWorker] = None
         self._ms_listen_token: int = 0
+        self._connect_token: int = 0
+        self._connecting_url: str = ""
         self._last_clip_url: str = ""
         self._last_seen_clip_text: str = ""
 
@@ -122,7 +124,12 @@ class EasyColabT4Desktop(QMainWindow):
                 self.settings.relay_ch or self.settings.relay_beacon_url
             ):
                 self._start_relay_listener(
-                    RelayChannel(self.settings.relay_beacon_url, self.settings.relay_ch),
+                    create_relay_channel(
+                        existing_ch=self.settings.relay_ch,
+                        existing_beacon=self.settings.relay_beacon_url,
+                        reset_url=False,
+                        app_dir=self.paths.app_dir,
+                    ),
                     target_node=self.settings.active_node,
                 )
             self.refresh_auth_status()
@@ -232,7 +239,7 @@ class EasyColabT4Desktop(QMainWindow):
 
         # Wire left-panel signals
         self.node_combo.currentIndexChanged.connect(self._on_node_changed)
-        self.btn_connect.clicked.connect(self.connect_server)
+        self.btn_connect.clicked.connect(lambda: self.connect_server(auto_retry=False))
         self.btn_open_webui.clicked.connect(self.open_webui_browser)
         self.btn_unload_vram.clicked.connect(self.unload_remote_vram)
         self.btn_open_out_dir.clicked.connect(self.open_local_out_dir)
@@ -915,6 +922,9 @@ class EasyColabT4Desktop(QMainWindow):
         self.log(f"🔀 已切换算力节点：{get_node_profile(new_node).display_name}")
 
     def _disconnect_client(self) -> None:
+        self._connect_token += 1
+        self._connecting_url = ""
+        self.btn_connect.setEnabled(True)
         if self.client is not None:
             self.client.close()
             self.client = None
@@ -941,7 +951,12 @@ class EasyColabT4Desktop(QMainWindow):
             return
         self._last_seen_clip_text = txt
         u = extract_public_url(txt)
-        if not u or u == self._last_clip_url or (self.client is not None and u == self.client.base_url):
+        if (
+            not u
+            or u == self._last_clip_url
+            or u == self._connecting_url
+            or (self.client is not None and u == self.client.base_url)
+        ):
             return
         self._last_clip_url = u
         inferred = infer_node_from_url(u)
@@ -1028,9 +1043,10 @@ class EasyColabT4Desktop(QMainWindow):
                 cf_worker_url=ch.cf_worker_url,
                 cf_worker_token=ch.cf_worker_token,
                 gist_id=ch.gist_id,
-                github_token=ch.github_token,
+                github_token=ch.cloud_github_token,
                 repo_root=self.paths.app_dir,
             )
+            self._last_seen_clip_text = code.strip()
             QApplication.clipboard().setText(code)
             self._start_relay_listener(ch, target_node="kaggle")
             self.log("📋 已复制 Kaggle T4×2 v2 一键启动 Cell（含 Cloudflare Worker + GitHub Gist 专属回传，收到后默认自动直连）。")
@@ -1059,10 +1075,11 @@ class EasyColabT4Desktop(QMainWindow):
                 cf_worker_url=ch.cf_worker_url,
                 cf_worker_token=ch.cf_worker_token,
                 gist_id=ch.gist_id,
-                github_token=ch.github_token,
+                github_token=ch.cloud_github_token,
                 repo_root=self.paths.app_dir,
             )
             text = build_terminal_oneline(code) if terminal else code
+            self._last_seen_clip_text = text.strip()
             QApplication.clipboard().setText(text)
             self.log(f"📋 已复制 {plat} {'Terminal 一行命令' if terminal else '一键启动 Cell'}（Cloudflare Worker + Gist 双通道回传，收到后默认自动直连）。")
             self._start_relay_listener(ch, target_node=node_id)
@@ -1121,11 +1138,21 @@ class EasyColabT4Desktop(QMainWindow):
     # Server Connection, Health, Logs, VRAM, Idle Watchdog & Shutdown
     # ------------------------------------------------------------------
     def connect_server(self, *, auto_retry: bool = False) -> None:
-        url = self.url_input.text().strip()
+        url = self.url_input.text().strip().rstrip("/")
         if not url.startswith("http"):
             if not auto_retry:
                 QMessageBox.warning(self, "地址无效", "请输入有效的云端公网或本地 URL！")
             return
+        if auto_retry and self.client is not None and self.client.base_url == url:
+            return
+        if auto_retry and self._connecting_url == url:
+            return
+
+        self._connect_token += 1
+        my_tok = self._connect_token
+        target_node = self.settings.active_node
+        self._connecting_url = url
+
         self._save_settings()
         self.btn_connect.setEnabled(False)
         self.conn_state_lbl.setText(
@@ -1137,6 +1164,8 @@ class EasyColabT4Desktop(QMainWindow):
             attempts = 5 if auto_retry else 1
             last_err: Optional[Exception] = None
             for i in range(attempts):
+                if self._connect_token != my_tok:
+                    raise RuntimeError("__SUPERSEDED__")
                 cli = EasyColabClient(url)
                 try:
                     health = cli.connect()
@@ -1145,25 +1174,45 @@ class EasyColabT4Desktop(QMainWindow):
                     cli.close()
                     last_err = e
                     if i + 1 < attempts:
-                        time.sleep(2.5)
+                        for _ in range(5):
+                            if self._connect_token != my_tok:
+                                raise RuntimeError("__SUPERSEDED__")
+                            time.sleep(0.5)
             assert last_err is not None
             raise last_err
 
+        def _ok(res) -> None:
+            cli, health = res
+            if my_tok != self._connect_token:
+                cli.close()
+                return
+            self._connecting_url = ""
+            self._on_connect_ok((cli, health), target_node=target_node)
+
+        def _fail(err: str) -> None:
+            if my_tok != self._connect_token or "__SUPERSEDED__" in str(err):
+                return
+            self._connecting_url = ""
+            self._on_connect_fail(err)
+
         w = CallableWorker(_do)
-        w.succeeded.connect(self._on_connect_ok)
-        w.failed.connect(self._on_connect_fail)
+        w.succeeded.connect(_ok)
+        w.failed.connect(_fail)
         self._launch_worker(w)
 
-    def _on_connect_ok(self, res) -> None:
+    def _on_connect_ok(self, res, *, target_node: Optional[str] = None) -> None:
         self.btn_connect.setEnabled(True)
-        self._disconnect_client()
+        if self.client is not None:
+            self.client.close()
+            self.client = None
         self.client, health = res
-        self.settings.set_node_url(self.settings.active_node, self.client.base_url)
+        node_to_save = target_node or self.settings.active_node
+        self.settings.set_node_url(node_to_save, self.client.base_url)
         self._save_settings()
         self.touch_activity()
         gpu = health.get("gpu") or "GPU"
         proto = health.get("protocol") or self.client.protocol
-        self.conn_state_lbl.setText(f"🟢 已连接 {get_node_profile(self.settings.active_node).display_name}\n[{proto}] {gpu}")
+        self.conn_state_lbl.setText(f"🟢 已连接 {get_node_profile(node_to_save).display_name}\n[{proto}] {gpu}")
         self.conn_state_lbl.setStyleSheet("color: #22c55e;")
         self.log(f"✅ 已连接 [{proto}] {self.client.base_url}\n{health.get('status_md', '')}")
         self._sync_remote_idle_timeout()

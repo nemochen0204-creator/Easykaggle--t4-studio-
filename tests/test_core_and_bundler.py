@@ -24,7 +24,7 @@ from easycolab.core.registry import (
 )
 from easycolab.providers.bundler import build_cloud_launcher, build_package_bundle, build_terminal_oneline
 from easycolab.providers.notebook_gen import NOTEBOOK_TARGETS, sync_all_notebooks
-from easycolab.providers.relay import extract_public_url, infer_node_from_url
+from easycolab.providers.relay import RelayConfig, _min_acceptable_ts, extract_public_url, infer_node_from_url
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -90,6 +90,16 @@ def test_relay_url_extraction():
     code = build_cloud_launcher("kaggle", repo_root=REPO_ROOT)
     assert "_CF_TOKEN = ''" in code
     assert "_GH_TOKEN = ''" in code
+
+    # Least-privilege guard: CLI OAuth tokens must never be exported to cloud VMs by default
+    cfg_oauth = RelayConfig(gist_id="g1", github_token=("gh" + "o_fake_full_scope_token"))
+    assert cfg_oauth.cloud_safe_github_token == ""
+    cfg_pat = RelayConfig(gist_id="g1", github_token="fine_grained_gist_only_example")
+    assert cfg_pat.cloud_safe_github_token == "fine_grained_gist_only_example"
+
+    # Clock-skew & channel-resume guard
+    assert _min_acceptable_ts(0) == 0
+    assert _min_acceptable_ts(1_000_000) == 400_000
 
 
 def test_cloud_launchers_compile_clean_and_bundle_runs_isolated(tmp_path: Path):

@@ -70,6 +70,12 @@ def test_desktop_window_node_switching_presets_and_settings(tmp_path: Path):
         win._prepare_waiting_for_url("Kaggle T4×2")
         assert win.url_input.text() == ""
         assert "等待" in win.conn_state_lbl.text()
+
+        # Verify disconnect increments monotonic _connect_token (superseding any in-flight retry worker)
+        prev_tok = win._connect_token
+        win._disconnect_client()
+        assert win._connect_token > prev_tok
+        assert win.btn_connect.isEnabled()
     finally:
         win.close()
         app.processEvents()
