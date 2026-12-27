@@ -62,6 +62,13 @@ except Exception:
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+if str(RESOURCE_DIR) not in sys.path:
+    sys.path.insert(0, str(RESOURCE_DIR))
+
+from easycolab.providers.bundler import build_cloud_launcher
+from easycolab.providers.relay import create_relay_channel
 HOME_KAGGLE_DIR = Path.home() / ".kaggle"
 LOCAL_KAGGLE_DIR = (Path.home() / "Videos" / "EasyColab_T4" / ".kaggle") if IS_FROZEN else (APP_DIR / ".kaggle")
 HOME_TOKEN_PATH = HOME_KAGGLE_DIR / "kaggle.json"
@@ -330,137 +337,22 @@ def cmd_kernel_status(slug: str) -> None:
 
 
 def _create_beacon() -> Tuple[str, str]:
-    """创建有状态 JSON 信标（api.restful-api.dev）与备用 ppng 管道名，避免轮询竞态与 ntfy 代理超时。"""
-    ppng_ch = "ec_" + uuid.uuid4().hex
-    beacon_url = ""
-    for _ in range(2):
-        try:
-            r = requests.post(
-                BEACON_API_BASE,
-                json={"name": "easycolab_t4x2", "data": {"status": "waiting", "url": "", "logs": []}},
-                timeout=10,
-            )
-            if r.status_code in (200, 201):
-                oid = (r.json() or {}).get("id")
-                if oid:
-                    beacon_url = f"{BEACON_API_BASE}/{oid}"
-                    break
-        except Exception:
-            time.sleep(0.8)
-    return beacon_url, ppng_ch
+    """委托 easycolab.providers.relay 统一创建多通道回传信标。"""
+    ch = create_relay_channel(prefix="ec_")
+    return ch.beacon_url, ch.channel_id
 
 
 def _build_kaggle_push_script(app_py_path: str, beacon_url: str, ppng_ch: str) -> str:
-    app_bytes = Path(app_py_path).read_text(encoding="utf-8").encode("utf-8")
-    b64_payload = base64.b64encode(zlib.compress(app_bytes, 9)).decode("ascii")
-    lines = [
-        "# EasyColab-T4 Auto Kaggle Server Runner (Interactive / Batch 通用)",
-        "import base64, json, os, re, subprocess, sys, threading, time, urllib.request, zlib",
-        f"_PAYLOAD = {b64_payload!r}",
-        f"_BEACON_URL = {beacon_url!r}",
-        f"_PPNG_URL = 'https://ppng.io/{ppng_ch}'",
-        f"_NTFY_URL = 'https://ntfy.sh/{ppng_ch}'",
-        "_APP_PATH = '/kaggle/working/easycolab_t4_app.py'",
-        "_LOGS = []",
-        "_FOUND_URL = ''",
-        "",
-        "def _push_beacon(log_msg='', url=''):",
-        "    global _FOUND_URL",
-        "    if log_msg:",
-        "        print(log_msg, flush=True)",
-        "        _LOGS.append(log_msg)",
-        "    if url:",
-        "        _FOUND_URL = url",
-        "    if _BEACON_URL:",
-        "        body = json.dumps({'name': 'easycolab_t4x2', 'data': {'status': 'ready' if _FOUND_URL else 'booting', 'url': _FOUND_URL, 'logs': _LOGS[-12:]}}).encode('utf-8')",
-        "        for _ in range(2):",
-        "            try:",
-        "                req = urllib.request.Request(_BEACON_URL, data=body, headers={'Content-Type': 'application/json'}, method='PUT')",
-        "                urllib.request.urlopen(req, timeout=8).read()",
-        "                break",
-        "            except Exception:",
-        "                time.sleep(0.8)",
-        "    _ntfy_payload = ('WAKE_URL:' + url) if url else log_msg",
-        "    if _ntfy_payload and _NTFY_URL:",
-        "        def _send_ntfy(_msg=_ntfy_payload):",
-        "            for _ in range(2):",
-        "                try:",
-        "                    req = urllib.request.Request(_NTFY_URL, data=_msg.encode('utf-8'), method='POST')",
-        "                    urllib.request.urlopen(req, timeout=10).read()",
-        "                    break",
-        "                except Exception:",
-        "                    time.sleep(1.0)",
-        "        threading.Thread(target=_send_ntfy, daemon=True).start()",
-        "    if url:",
-        "        def _send_ppng():",
-        "            for _ in range(3):",
-        "                try:",
-        "                    req = urllib.request.Request(_PPNG_URL, data=('WAKE_URL:' + url).encode('utf-8'), method='POST')",
-        "                    urllib.request.urlopen(req, timeout=25).read()",
-        "                    break",
-        "                except Exception:",
-        "                    time.sleep(1.5)",
-        "        threading.Thread(target=_send_ppng, daemon=True).start()",
-        "",
-        "os.makedirs('/kaggle/working', exist_ok=True)",
-        "with open(_APP_PATH, 'wb') as _f:",
-        "    _f.write(zlib.decompress(base64.b64decode(_PAYLOAD)))",
-        "_push_beacon('WAKE_LOG: ✅ 云端已启动！正在检查 GPU 与运行环境...')",
-        "subprocess.run('which ffmpeg >/dev/null 2>&1 || (apt-get -qq update && apt-get -qq -y install ffmpeg >/dev/null 2>&1)', shell=True, check=False)",
-        "",
-        "_need = False",
-        "for _mod in ('diffusers', 'bitsandbytes', 'sdnq', 'edge_tts', 'gradio', 'hf_transfer'):",
-        "    try:",
-        "        __import__(_mod)",
-        "    except ImportError:",
-        "        _need = True",
-        "        break",
-        "if not _need:",
-        "    try:",
-        "        import diffusers as _df",
-        "        if not (hasattr(_df, 'Flux2KleinPipeline') and hasattr(_df, 'SanaSprintPipeline') and hasattr(_df, 'ZImagePipeline')):",
-        "            _need = True",
-        "    except Exception:",
-        "        _need = True",
-        "if _need:",
-        "    _push_beacon('WAKE_LOG: 📦 首次运行正在安装 T4×2 多模态引擎依赖（约 1~2 分钟，请耐心等待）...')",
-        "    _pip_r = subprocess.run([",
-        "        sys.executable, '-m', 'pip', 'install', '-q', '-U',",
-        "        'git+https://github.com/huggingface/diffusers.git',",
-        "        'transformers', 'accelerate', 'bitsandbytes', 'sdnq',",
-        "        'huggingface_hub', 'hf_transfer', 'ftfy', 'sentencepiece',",
-        "        'imageio', 'imageio-ffmpeg', 'av', 'psutil', 'gradio', 'edge-tts',",
-        "    ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')",
-        "    if _pip_r.returncode != 0:",
-        "        print(_pip_r.stdout[-3000:], flush=True)",
-        "        raise subprocess.CalledProcessError(_pip_r.returncode, _pip_r.args)",
-        "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'f5-tts'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)",
-        "    _push_beacon('WAKE_LOG: ✅ 依赖安装完成！')",
-        "",
-        "_push_beacon('WAKE_LOG: 🚀 正在拉起 Gradio 公网访问隧道（完成后本地将自动连接）...')",
-        "proc = subprocess.Popen(",
-        "    [sys.executable, '-u', _APP_PATH],",
-        "    cwd='/kaggle/working',",
-        "    stdout=subprocess.PIPE,",
-        "    stderr=subprocess.STDOUT,",
-        "    text=True,",
-        "    encoding='utf-8',",
-        "    errors='replace',",
-        ")",
-        "_url_re = re.compile(r'https://[a-zA-Z0-9.-]+\\.gradio\\.live')",
-        "_sent_url = False",
-        "for _line in proc.stdout:",
-        "    sys.stdout.write(_line)",
-        "    sys.stdout.flush()",
-        "    if not _sent_url:",
-        "        _m = _url_re.search(_line)",
-        "        if _m:",
-        "            _u = _m.group(0)",
-        "            _push_beacon('WAKE_LOG: 🎉 已获取公网链接，正在回传本地桌面端...', url=_u)",
-        "            _sent_url = True",
-        "proc.wait()",
-    ]
-    return "\n".join(lines) + "\n"
+    """委托 easycolab.providers.bundler 单一真源生成 Kaggle v2 启动脚本。"""
+    repo_root = Path(app_py_path).resolve().parent if app_py_path else APP_DIR
+    if not (repo_root / "easycolab").is_dir():
+        repo_root = RESOURCE_DIR if (RESOURCE_DIR / "easycolab").is_dir() else APP_DIR
+    return build_cloud_launcher(
+        "kaggle",
+        beacon_url=beacon_url,
+        ppng_ch=ppng_ch,
+        repo_root=repo_root,
+    )
 
 
 def cmd_wake_kaggle(

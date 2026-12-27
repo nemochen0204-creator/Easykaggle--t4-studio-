@@ -28,6 +28,21 @@ DATA_FILES = [
 ]
 
 HIDDEN_IMPORTS = [
+    "easycolab",
+    "easycolab.core",
+    "easycolab.core.registry",
+    "easycolab.core.config",
+    "easycolab.core.os_shell",
+    "easycolab.client",
+    "easycolab.client.http_client",
+    "easycolab.providers",
+    "easycolab.providers.relay",
+    "easycolab.providers.bundler",
+    "easycolab.providers.notebook_gen",
+    "easycolab.desktop",
+    "easycolab.desktop.theme",
+    "easycolab.desktop.workers",
+    "easycolab.desktop.main_window",
     "t4_colab_bridge",
     "kaggle_bridge",
     "colab_cli",
@@ -125,6 +140,9 @@ def main() -> None:
         src = ROOT / f
         if src.is_file():
             cmd += ["--add-data", f"{src}{os.pathsep}."]
+    pkg_dir = ROOT / "easycolab"
+    if pkg_dir.is_dir():
+        cmd += ["--add-data", f"{pkg_dir}{os.pathsep}easycolab"]
     for mod in HIDDEN_IMPORTS:
         cmd += ["--hidden-import", mod]
     for pkg in COLLECT_DATA:
