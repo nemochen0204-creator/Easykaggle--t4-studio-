@@ -17,9 +17,10 @@ _APP_ROOT = Path(__file__).resolve().parent
 if str(_APP_ROOT) not in sys.path:
     sys.path.insert(0, str(_APP_ROOT))
 
-from easycolab.core.os_shell import apply_windows_runtime_bootstrap
+from easycolab.core.os_shell import apply_system_proxies_to_env, apply_windows_runtime_bootstrap
 
 apply_windows_runtime_bootstrap(_APP_ROOT)
+apply_system_proxies_to_env()
 
 # PyInstaller frozen subprocess router: dispatch bridges before importing PySide6
 if len(sys.argv) >= 2 and sys.argv[1] in ("--bridge-colab", "--bridge-kaggle"):

@@ -68,7 +68,7 @@ if str(RESOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(RESOURCE_DIR))
 
 from easycolab.providers.bundler import build_cloud_launcher
-from easycolab.providers.relay import create_relay_channel
+from easycolab.providers.relay import RelayChannel, create_relay_channel, wait_for_relay_url
 HOME_KAGGLE_DIR = Path.home() / ".kaggle"
 LOCAL_KAGGLE_DIR = (Path.home() / "Videos" / "EasyColab_T4" / ".kaggle") if IS_FROZEN else (APP_DIR / ".kaggle")
 HOME_TOKEN_PATH = HOME_KAGGLE_DIR / "kaggle.json"
@@ -468,91 +468,65 @@ def cmd_wake_kaggle(
     else:
         print("WAKE_LOG: ☁️ 已提交 Kaggle 后台批处理队列，正在等待分配 GPU...", flush=True)
 
-    # 后台同时挂起 ppng.io 备用接收线程
-    ppng_result: Dict[str, str] = {}
-
-    def _listen_ppng():
-        try:
-            r = requests.get(f"https://ppng.io/{ppng_ch}", timeout=600)
-            if r.status_code == 200 and r.text.strip().startswith("WAKE_URL:"):
-                ppng_result["url"] = r.text.strip().split("WAKE_URL:", 1)[1].strip()
-        except Exception:
-            pass
-
-    threading.Thread(target=_listen_ppng, daemon=True).start()
-
-    seen_logs = set()
-    deadline = time.time() + 600
-    last_status_ts = 0.0
-    last_printed_status = ""
-    gradio_re = re.compile(r"https://[a-zA-Z0-9.-]+\.gradio\.live")
-
-    while time.time() < deadline:
-        if ppng_result.get("url"):
-            print("WAKE_URL:" + ppng_result["url"], flush=True)
+    # 统一使用 easycolab.providers.relay (api.cl1p.net 主通道 + 自动重连 ppng.io + ntfy.sh)
+    relay_ch = RelayChannel(beacon_url=beacon_url, channel_id=ppng_ch)
+    if is_interactive:
+        res = wait_for_relay_url(
+            relay_ch,
+            timeout_sec=600.0,
+            on_log=lambda lg: print(lg, flush=True),
+            verify_live=False,
+        )
+        u = (res.get("url") or "").strip()
+        if u.startswith("http"):
+            print("WAKE_URL:" + u, flush=True)
             return
+    else:
+        stop_ev = threading.Event()
+        relay_out: dict = {}
 
-        if beacon_url:
-            try:
-                rb = requests.get(beacon_url, timeout=8)
-                if rb.status_code == 200:
-                    bdata = (rb.json() or {}).get("data") or {}
-                    for lg in bdata.get("logs") or []:
-                        if lg and lg not in seen_logs:
-                            seen_logs.add(lg)
-                            print(lg, flush=True)
-                    u = (bdata.get("url") or "").strip()
-                    if u.startswith("http"):
-                        print("WAKE_URL:" + u, flush=True)
-                        return
-            except Exception:
-                pass
+        def _bg_relay():
+            relay_out.update(
+                wait_for_relay_url(
+                    relay_ch,
+                    timeout_sec=600.0,
+                    is_cancelled=stop_ev.is_set,
+                    on_log=lambda lg: print(lg, flush=True),
+                    verify_live=False,
+                )
+            )
 
+        threading.Thread(target=_bg_relay, daemon=True).start()
+        deadline = time.time() + 600
+        last_status_ts = 0.0
+        last_printed_status = ""
+        gradio_re = re.compile(r"https://[a-zA-Z0-9.-]+\.gradio\.live")
         try:
-            rn = requests.get(f"https://ntfy.sh/{ppng_ch}/json?poll=1", timeout=8)
-            if rn.status_code == 200 and rn.text.strip():
-                for line in rn.text.splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except Exception:
-                        continue
-                    msg = str(ev.get("message") or "").strip()
-                    if not msg:
-                        continue
-                    if msg.startswith("WAKE_URL:"):
-                        u = msg.split("WAKE_URL:", 1)[1].strip()
-                        if u.startswith("http"):
-                            print("WAKE_URL:" + u, flush=True)
+            while time.time() < deadline:
+                if relay_out.get("url"):
+                    print("WAKE_URL:" + relay_out["url"], flush=True)
+                    return
+                now = time.time()
+                if now - last_status_ts >= 15:
+                    last_status_ts = now
+                    ok, kdata = _fetch_kernel_status(auth_type, username, secret, username, active_slug, token_path)
+                    if ok:
+                        st = str(kdata.get("status") or "").lower().split(".")[-1]
+                        if st != last_printed_status:
+                            last_printed_status = st
+                            print(f"WAKE_LOG: ☁️ Kaggle 批处理状态：{st.upper()}", flush=True)
+                        if st == "running":
+                            log_txt = _fetch_kernel_logs(auth_type, username, secret, username, active_slug, token_path)
+                            m = gradio_re.search(log_txt or "")
+                            if m:
+                                print("WAKE_URL:" + m.group(0), flush=True)
+                                return
+                        elif st in ("error", "cancelacknowledged", "complete"):
+                            print(f"WAKE_ERROR: Kaggle 批处理提前结束 ({kdata.get('failureMessage') or st})", flush=True)
                             return
-                    elif msg not in seen_logs:
-                        seen_logs.add(msg)
-                        print(msg, flush=True)
-        except Exception:
-            pass
-
-        if not is_interactive:
-            now = time.time()
-            if now - last_status_ts >= 15:
-                last_status_ts = now
-                ok, kdata = _fetch_kernel_status(auth_type, username, secret, username, active_slug, token_path)
-                if ok:
-                    st = str(kdata.get("status") or "").lower().split(".")[-1]
-                    if st != last_printed_status:
-                        last_printed_status = st
-                        print(f"WAKE_LOG: ☁️ Kaggle 批处理状态：{st.upper()}", flush=True)
-                    if st == "running":
-                        log_txt = _fetch_kernel_logs(auth_type, username, secret, username, active_slug, token_path)
-                        m = gradio_re.search(log_txt or "")
-                        if m:
-                            print("WAKE_URL:" + m.group(0), flush=True)
-                            return
-                    elif st in ("error", "cancelacknowledged", "complete"):
-                        print(f"WAKE_ERROR: Kaggle 批处理提前结束 ({kdata.get('failureMessage') or st})", flush=True)
-                        return
-
-        time.sleep(2.5)
+                time.sleep(2.0)
+        finally:
+            stop_ev.set()
 
     print("WAKE_ERROR: 等待云端回传超时（600秒），请确认已在 Kaggle 页面点击「Run All」且右侧 Internet 已开启。", flush=True)
 

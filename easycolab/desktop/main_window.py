@@ -899,6 +899,11 @@ class EasyColabT4Desktop(QMainWindow):
         self._apply_node_capabilities(new_node)
         self.url_input.setText(self.settings.active_url())
         self._disconnect_client()
+        if new_node in ("modelscope", "amd_radeon") and (self.settings.relay_ch or self.settings.relay_beacon_url):
+            self._start_relay_listener(
+                RelayChannel(self.settings.relay_beacon_url, self.settings.relay_ch),
+                target_node=new_node,
+            )
         self.conn_state_lbl.setText(f"⚪ 已切换至 {get_node_profile(new_node).display_name}（请连接服务端）")
         self.conn_state_lbl.setStyleSheet("color: #f59e0b;")
         self._save_settings()
@@ -1032,7 +1037,7 @@ class EasyColabT4Desktop(QMainWindow):
                 ch,
                 timeout_sec=600.0,
                 is_cancelled=lambda: self._ms_listen_token != my_tok,
-                verify_live=True,
+                verify_live=False,
             )
         )
 
