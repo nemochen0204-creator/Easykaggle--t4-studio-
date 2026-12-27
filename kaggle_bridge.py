@@ -359,6 +359,7 @@ def _build_kaggle_push_script(app_py_path: str, beacon_url: str, ppng_ch: str) -
         f"_PAYLOAD = {b64_payload!r}",
         f"_BEACON_URL = {beacon_url!r}",
         f"_PPNG_URL = 'https://ppng.io/{ppng_ch}'",
+        f"_NTFY_URL = 'https://ntfy.sh/{ppng_ch}'",
         "_APP_PATH = '/kaggle/working/easycolab_t4_app.py'",
         "_LOGS = []",
         "_FOUND_URL = ''",
@@ -379,13 +380,26 @@ def _build_kaggle_push_script(app_py_path: str, beacon_url: str, ppng_ch: str) -
         "                break",
         "            except Exception:",
         "                time.sleep(0.8)",
+        "    _ntfy_payload = ('WAKE_URL:' + url) if url else log_msg",
+        "    if _ntfy_payload and _NTFY_URL:",
+        "        def _send_ntfy(_msg=_ntfy_payload):",
+        "            for _ in range(2):",
+        "                try:",
+        "                    req = urllib.request.Request(_NTFY_URL, data=_msg.encode('utf-8'), method='POST')",
+        "                    urllib.request.urlopen(req, timeout=10).read()",
+        "                    break",
+        "                except Exception:",
+        "                    time.sleep(1.0)",
+        "        threading.Thread(target=_send_ntfy, daemon=True).start()",
         "    if url:",
         "        def _send_ppng():",
-        "            try:",
-        "                req = urllib.request.Request(_PPNG_URL, data=('WAKE_URL:' + url).encode('utf-8'), method='POST')",
-        "                urllib.request.urlopen(req, timeout=25).read()",
-        "            except Exception:",
-        "                pass",
+        "            for _ in range(3):",
+        "                try:",
+        "                    req = urllib.request.Request(_PPNG_URL, data=('WAKE_URL:' + url).encode('utf-8'), method='POST')",
+        "                    urllib.request.urlopen(req, timeout=25).read()",
+        "                    break",
+        "                except Exception:",
+        "                    time.sleep(1.5)",
         "        threading.Thread(target=_send_ppng, daemon=True).start()",
         "",
         "os.makedirs('/kaggle/working', exist_ok=True)",
@@ -401,6 +415,13 @@ def _build_kaggle_push_script(app_py_path: str, beacon_url: str, ppng_ch: str) -
         "    except ImportError:",
         "        _need = True",
         "        break",
+        "if not _need:",
+        "    try:",
+        "        import diffusers as _df",
+        "        if not (hasattr(_df, 'Flux2KleinPipeline') and hasattr(_df, 'SanaSprintPipeline') and hasattr(_df, 'ZImagePipeline')):",
+        "            _need = True",
+        "    except Exception:",
+        "        _need = True",
         "if _need:",
         "    _push_beacon('WAKE_LOG: 📦 首次运行正在安装 T4×2 多模态引擎依赖（约 1~2 分钟，请耐心等待）...')",
         "    _pip_r = subprocess.run([",
@@ -594,6 +615,30 @@ def cmd_wake_kaggle(
                         return
             except Exception:
                 pass
+
+        try:
+            rn = requests.get(f"https://ntfy.sh/{ppng_ch}/json?poll=1", timeout=8)
+            if rn.status_code == 200 and rn.text.strip():
+                for line in rn.text.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    msg = str(ev.get("message") or "").strip()
+                    if not msg:
+                        continue
+                    if msg.startswith("WAKE_URL:"):
+                        u = msg.split("WAKE_URL:", 1)[1].strip()
+                        if u.startswith("http"):
+                            print("WAKE_URL:" + u, flush=True)
+                            return
+                    elif msg not in seen_logs:
+                        seen_logs.add(msg)
+                        print(msg, flush=True)
+        except Exception:
+            pass
 
         if not is_interactive:
             now = time.time()

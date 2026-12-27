@@ -669,7 +669,15 @@ def _load_image_pipeline_inner(model_label: str, force_download: bool = False):
             load_kwargs["device_map"] = "balanced"
             used_dev_map = True
         _log_line(f"🚀 加载 FLUX.2 Klein 4B ({repo}, dtype={dtype}, device_map={load_kwargs.get('device_map')})")
-        pipe = factory.from_pretrained(repo, **load_kwargs)
+        try:
+            pipe = factory.from_pretrained(repo, **load_kwargs)
+        except (NotImplementedError, ValueError, RuntimeError) as _dm_err:
+            if not used_dev_map:
+                raise
+            _log_line(f"⚠️ FLUX.2 Klein device_map=balanced 回退为 CPU offload: {_dm_err}")
+            load_kwargs.pop("device_map", None)
+            used_dev_map = False
+            pipe = factory.from_pretrained(repo, **load_kwargs)
         if not used_dev_map:
             if _is_high_vram():
                 try:
@@ -2546,7 +2554,7 @@ def _mount_ec_http_api(app) -> None:
                 "rocm": IS_ROCM,
                 "vram_used_gb": vram_used,
                 "vram_total_gb": vram_total,
-                "current_model": MODEL_MANAGER.current_key() or "",
+                "current_model": MODEL_MANAGER.current_key or "",
                 "uptime_sec": round(time.time() - _SERVER_START_TS, 1),
                 "progress": _get_progress_snapshot(),
                 "status_md": get_system_status_md(),
